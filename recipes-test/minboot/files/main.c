@@ -30,6 +30,6 @@ int main(void)
     REG(0x2c) = 0x60;  /* 8N1, FIFO disabled */
     REG(0x30) = 0x101; /* UARTEN | TXE */
 
-    uart_puts("TIGER-CH4: Hello from UART0!\n");
+    uart_puts("TIGER: Hello from UART0!\n");
     return 0;
 }
