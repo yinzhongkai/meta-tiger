@@ -1,0 +1,158 @@
+From 77e4e217d1e9444fdef89f16402486535104806d Mon Sep 17 00:00:00 2001
+From: "zhongkai.yin" <yinzhongkai@yeah.net>
+Date: Tue, 1 Dec 2026 01:31:23 +0800
+Subject: [PATCH] T-019: arm: add optional read-only FIP to Tiger
+
+Map the byte extent of a separate firmware package at 0x0a000000. Keep raw BIOS at the existing ROM address and leave the FIP window unmapped when no image is specified.
+Upstream-Status: Inappropriate [project-specific teaching platform]
+---
+ hw/arm/tiger.c | 101 +++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 101 insertions(+)
+
+diff --git a/hw/arm/tiger.c b/hw/arm/tiger.c
+index 1b113dd4e..a59abea28 100644
+--- a/hw/arm/tiger.c
++++ b/hw/arm/tiger.c
+@@ -7,6 +7,7 @@
+ #include "qemu/units.h"
+ #include "qemu/datadir.h"
+ #include "qapi/error.h"
++#include "qemu/error-report.h"
+ #include "exec/address-spaces.h"
+ #include "hw/arm/boot.h"
+ #include "hw/boards.h"
+@@ -28,14 +29,107 @@ OBJECT_DECLARE_SIMPLE_TYPE(TigerMachineState, TIGER_MACHINE)
+ #define TIGER_RAM_SIZE GiB
+ #define TIGER_UART_BASE 0x09000000ULL
+ #define TIGER_CLOCK_HZ 24000000
++#define TIGER_FIP_BASE 0x0a000000ULL
++#define TIGER_FIP_CAPACITY (16 * MiB)
+ 
+ struct TigerMachineState {
+     MachineState parent_obj;
+     MemoryRegion rom;
++    MemoryRegion fip;
++    char *fip_path;
+     Clock *uartclk;
+     struct arm_boot_info bootinfo;
+ };
+ 
++static char *tiger_get_fip(Object *obj, Error **errp)
++{
++    TigerMachineState *s = TIGER_MACHINE(obj);
++
++    return g_strdup(s->fip_path);
++}
++
++static void tiger_set_fip(Object *obj, const char *value, Error **errp)
++{
++    TigerMachineState *s = TIGER_MACHINE(obj);
++
++    g_free(s->fip_path);
++    s->fip_path = g_strdup(value);
++}
++
++static void tiger_finalize(Object *obj)
++{
++    TigerMachineState *s = TIGER_MACHINE(obj);
++
++    g_free(s->fip_path);
++}
++
++static void tiger_load_fip(TigerMachineState *s, MemoryRegion *sysmem)
++{
++    Error *err = NULL;
++    struct stat st;
++    int flags = O_RDONLY | O_BINARY;
++    int fd;
++    uint8_t *dest;
++    size_t remaining;
++
++    if (!s->fip_path) {
++        return;
++    }
++    if (!s->fip_path[0]) {
++        error_report("tiger: fip requires a file path");
++        exit(1);
++    }
++#ifdef O_NONBLOCK
++    /* Reject FIFOs without waiting for a writer. */
++    flags |= O_NONBLOCK;
++#endif
++    fd = qemu_open(s->fip_path, flags, &err);
++    if (fd < 0) {
++        error_prepend(&err, "tiger: cannot open FIP image: ");
++        error_report_err(err);
++        exit(1);
++    }
++    if (fstat(fd, &st) < 0) {
++        error_report("tiger: cannot stat FIP image '%s': %s",
++                     s->fip_path, strerror(errno));
++        exit(1);
++    }
++    if (!S_ISREG(st.st_mode)) {
++        error_report("tiger: FIP image '%s' must be a regular file",
++                     s->fip_path);
++        exit(1);
++    }
++    if (st.st_size <= 0 || st.st_size > TIGER_FIP_CAPACITY) {
++        error_report("tiger: FIP image '%s' must contain 1 to %u bytes",
++                     s->fip_path, (unsigned int)TIGER_FIP_CAPACITY);
++        exit(1);
++    }
++
++    /* Copy once at initialization and expose only the file's bytes. */
++    memory_region_init_rom(&s->fip, NULL, "tiger.fip", st.st_size,
++                           &error_fatal);
++    dest = memory_region_get_ram_ptr(&s->fip);
++    remaining = st.st_size;
++    while (remaining > 0) {
++        ssize_t count = read(fd, dest, remaining);
++
++        if (count < 0 && errno == EINTR) {
++            continue;
++        }
++        if (count <= 0) {
++            error_report("tiger: cannot read FIP image '%s': %s",
++                         s->fip_path,
++                         count == 0 ? "unexpected end of file" :
++                                      strerror(errno));
++            exit(1);
++        }
++        dest += count;
++        remaining -= count;
++    }
++    close(fd);
++    memory_region_add_subregion(sysmem, TIGER_FIP_BASE, &s->fip);
++}
++
+ static void tiger_init(MachineState *ms)
+ {
+     TigerMachineState *s = TIGER_MACHINE(ms);
+@@ -85,6 +179,8 @@ static void tiger_init(MachineState *ms)
+         exit(1);
+     }
+ 
++    tiger_load_fip(s, sysmem);
++
+     cpu = ARM_CPU(object_new(ms->cpu_type));
+     object_property_set_bool(OBJECT(cpu), "has_el2", true, &error_fatal);
+     object_property_set_bool(OBJECT(cpu), "has_el3", true, &error_fatal);
+@@ -138,12 +234,17 @@ static void tiger_class_init(ObjectClass *oc, void *data)
+     mc->no_cdrom = true;
+     mc->no_floppy = true;
+     mc->no_parallel = true;
++
++    object_class_property_add_str(oc, "fip", tiger_get_fip, tiger_set_fip);
++    object_class_property_set_description(oc, "fip",
++                                         "Path to the read-only FIP image");
+ }
+ 
+ static const TypeInfo tiger_machine_type = {
+     .name = TYPE_TIGER_MACHINE,
+     .parent = TYPE_MACHINE,
+     .instance_size = sizeof(TigerMachineState),
++    .instance_finalize = tiger_finalize,
+     .class_init = tiger_class_init,
+ };
+ 
