@@ -1,0 +1,688 @@
+From d9bce9bf95d134bdc5c94cad93df5d6578254685 Mon Sep 17 00:00:00 2001
+From: "zhongkai.yin" <yinzhongkai@yeah.net>
+Date: Tue, 1 Dec 2026 02:02:45 +0800
+Subject: [PATCH] plat: add Tiger early TF-A boot path
+
+Start from raw BL1, read BL2 and BL31 from the read-only QEMU FIP, then park in early BL31 before runtime services. Report bad or unreadable FIP inputs in BL1.
+
+Upstream-Status: Inappropriate [project-specific QEMU Tiger teaching platform]
+---
+ plat/tiger/include/plat_macros.S  |  10 ++
+ plat/tiger/include/platform_def.h |  48 +++++++++
+ plat/tiger/platform.mk            |  37 +++++++
+ plat/tiger/tiger.h                |  16 +++
+ plat/tiger/tiger_bl31.c           |  91 ++++++++++++++++
+ plat/tiger/tiger_boot.c           | 168 ++++++++++++++++++++++++++++++
+ plat/tiger/tiger_common.c         |  33 ++++++
+ plat/tiger/tiger_helpers.S        |  72 +++++++++++++
+ plat/tiger/tiger_io.c             | 130 +++++++++++++++++++++++
+ 9 files changed, 605 insertions(+)
+ create mode 100644 plat/tiger/include/plat_macros.S
+ create mode 100644 plat/tiger/include/platform_def.h
+ create mode 100644 plat/tiger/platform.mk
+ create mode 100644 plat/tiger/tiger.h
+ create mode 100644 plat/tiger/tiger_bl31.c
+ create mode 100644 plat/tiger/tiger_boot.c
+ create mode 100644 plat/tiger/tiger_common.c
+ create mode 100644 plat/tiger/tiger_helpers.S
+ create mode 100644 plat/tiger/tiger_io.c
+
+diff --git a/plat/tiger/include/plat_macros.S b/plat/tiger/include/plat_macros.S
+new file mode 100644
+index 0000000..480c7e4
+--- /dev/null
++++ b/plat/tiger/include/plat_macros.S
+@@ -0,0 +1,10 @@
++/* SPDX-License-Identifier: BSD-3-Clause */
++
++#ifndef TIGER_PLAT_MACROS_S
++#define TIGER_PLAT_MACROS_S
++
++/* The model has no platform-specific crash registers to dump. */
++	.macro plat_crash_print_regs
++	.endm
++
++#endif
+diff --git a/plat/tiger/include/platform_def.h b/plat/tiger/include/platform_def.h
+new file mode 100644
+index 0000000..c5e2058
+--- /dev/null
++++ b/plat/tiger/include/platform_def.h
+@@ -0,0 +1,48 @@
++/* SPDX-License-Identifier: BSD-3-Clause */
++
++#ifndef TIGER_PLATFORM_DEF_H
++#define TIGER_PLATFORM_DEF_H
++
++#include <arch.h>
++#include <common/tbbr/tbbr_img_def.h>
++#include <lib/utils_def.h>
++#include <plat/common/common_def.h>
++
++#define PLATFORM_CORE_COUNT             U(1)
++#define PLATFORM_STACK_SIZE             U(0x1000)
++#define CACHE_WRITEBACK_GRANULE          U(64)
++
++#define PLAT_MAX_PWR_LVL                 U(1)
++#define PLAT_NUM_PWR_DOMAINS             U(2)
++#define PLAT_MAX_RET_STATE               U(1)
++#define PLAT_MAX_OFF_STATE               U(2)
++
++#define PLAT_PHY_ADDR_SPACE_SIZE         (ULL(1) << 32)
++#define PLAT_VIRT_ADDR_SPACE_SIZE        (ULL(1) << 32)
++#define MAX_XLAT_TABLES                  U(8)
++#define MAX_MMAP_REGIONS                 U(8)
++#define MAX_IO_DEVICES                   U(2)
++#define MAX_IO_HANDLES                   U(4)
++
++#define TIGER_UART_BASE                  UL(0x09000000)
++#define TIGER_UART_SIZE                  UL(0x1000)
++#define TIGER_CLOCK_HZ                   U(24000000)
++#define TIGER_UART_BAUD                  U(115200)
++
++#define TIGER_FIP_BASE                   UL(0x0a000000)
++#define TIGER_FIP_CAPACITY               UL(0x01000000)
++
++/* All writable boot allocations stay within the model's existing DDR. */
++#define TIGER_BOOT_RAM_BASE              UL(0x40000000)
++#define TIGER_BOOT_RAM_LIMIT             UL(0x41000000)
++
++#define BL1_RO_BASE                      UL(0x0)
++#define BL1_RO_LIMIT                     UL(0x00100000)
++#define BL1_RW_BASE                      TIGER_BOOT_RAM_BASE
++#define BL1_RW_LIMIT                     UL(0x40100000)
++#define BL2_BASE                         BL1_RW_LIMIT
++#define BL2_LIMIT                        UL(0x40400000)
++#define BL31_BASE                        BL2_LIMIT
++#define BL31_LIMIT                       UL(0x40800000)
++
++#endif
+diff --git a/plat/tiger/platform.mk b/plat/tiger/platform.mk
+new file mode 100644
+index 0000000..101bb15
+--- /dev/null
++++ b/plat/tiger/platform.mk
+@@ -0,0 +1,37 @@
++# SPDX-License-Identifier: BSD-3-Clause
++
++# QEMU tiger is a single Cortex-A53 with a fixed cold reset address.
++ARM_ARCH_MAJOR := 8
++ARM_ARCH_MINOR := 0
++COLD_BOOT_SINGLE_CPU := 1
++PROGRAMMABLE_RESET_ADDRESS := 1
++RESET_TO_BL2 := 0
++RESET_TO_BL31 := 0
++USE_COHERENT_MEM := 0
++HW_ASSISTED_COHERENCY := 1
++CTX_INCLUDE_AARCH32_REGS := 0
++SEPARATE_CODE_AND_RODATA := 1
++NEED_BL33 := no
++
++TIGER_DIR := plat/tiger
++PLAT_INCLUDES += -I$(TIGER_DIR)/include
++
++include lib/xlat_tables_v2/xlat_tables.mk
++
++PLAT_BL_COMMON_SOURCES += $(TIGER_DIR)/tiger_common.c \
++			  $(TIGER_DIR)/tiger_helpers.S \
++			  drivers/arm/pl011/aarch64/pl011_console.S
++
++TIGER_LOAD_SOURCES := $(TIGER_DIR)/tiger_boot.c \
++		      $(TIGER_DIR)/tiger_io.c \
++		      drivers/io/io_storage.c \
++		      drivers/io/io_memmap.c \
++		      drivers/io/io_fip.c \
++		      $(XLAT_TABLES_LIB_SRCS)
++
++BL1_SOURCES += $(TIGER_LOAD_SOURCES) lib/cpus/aarch64/cortex_a53.S
++BL2_SOURCES += $(TIGER_LOAD_SOURCES) common/desc_image_load.c
++BL31_SOURCES += $(TIGER_DIR)/tiger_bl31.c \
++		lib/cpus/aarch64/cortex_a53.S \
++		plat/common/plat_psci_common.c \
++		$(XLAT_TABLES_LIB_SRCS)
+diff --git a/plat/tiger/tiger.h b/plat/tiger/tiger.h
+new file mode 100644
+index 0000000..b0f9c24
+--- /dev/null
++++ b/plat/tiger/tiger.h
+@@ -0,0 +1,16 @@
++/* SPDX-License-Identifier: BSD-3-Clause */
++
++#ifndef TIGER_H
++#define TIGER_H
++
++#include <lib/utils_def.h>
++
++void tiger_console_init(void);
++void tiger_io_setup(void);
++void __dead2 tiger_park(void);
++
++#if defined(IMAGE_BL1)
++void __dead2 tiger_fip_read_abort(unsigned long esr, unsigned long far);
++#endif
++
++#endif
+diff --git a/plat/tiger/tiger_bl31.c b/plat/tiger/tiger_bl31.c
+new file mode 100644
+index 0000000..0c12476
+--- /dev/null
++++ b/plat/tiger/tiger_bl31.c
+@@ -0,0 +1,91 @@
++/* SPDX-License-Identifier: BSD-3-Clause */
++
++#include <errno.h>
++
++#include <arch_helpers.h>
++#include <bl31/interrupt_mgmt.h>
++#include <common/bl_common.h>
++#include <common/debug.h>
++#include <common/desc_image_load.h>
++#include <lib/psci/psci.h>
++#include <plat/common/platform.h>
++#include <platform_def.h>
++
++#include "tiger.h"
++
++static bool tiger_bl2_contains(uintptr_t addr, size_t size)
++{
++	return (addr >= BL2_BASE) && (addr <= BL2_LIMIT - size);
++}
++
++void bl31_early_platform_setup2(u_register_t arg0, u_register_t arg1,
++				u_register_t arg2, u_register_t arg3)
++{
++	const bl_params_t *params = (const bl_params_t *)arg0;
++	const bl_params_node_t *node;
++
++	tiger_console_init();
++	NOTICE("TIGER BL31: entered EL%u\n", get_current_el());
++
++	if (!tiger_bl2_contains(arg0, sizeof(*params)) ||
++	    (params->h.type != PARAM_BL_PARAMS) || (params->h.version != VERSION_2))
++		goto bad_handoff;
++
++	node = params->head;
++	if (!tiger_bl2_contains((uintptr_t)node, sizeof(*node)) ||
++	    (node->image_id != BL31_IMAGE_ID) || (node->next_params_info != NULL) ||
++	    !tiger_bl2_contains((uintptr_t)node->ep_info, sizeof(*node->ep_info)) ||
++	    (node->ep_info->pc != BL31_BASE))
++		goto bad_handoff;
++
++	NOTICE("TIGER BL31: handoff 0x%lx, entry 0x%lx; stopping before runtime services\n",
++	       (unsigned long)arg0, (unsigned long)node->ep_info->pc);
++	tiger_park();
++
++bad_handoff:
++	ERROR("TIGER BL31: invalid BL2 handoff\n");
++	tiger_park();
++}
++
++/* The standard BL31 image links these hooks. The cold path parks above. */
++void bl31_plat_arch_setup(void)
++{
++	tiger_park();
++}
++
++void bl31_platform_setup(void)
++{
++	tiger_park();
++}
++
++entry_point_info_t *bl31_plat_get_next_image_ep_info(unsigned int type)
++{
++	return NULL;
++}
++
++int plat_setup_psci_ops(uintptr_t entrypoint, const plat_psci_ops_t **ops)
++{
++	return -ENOTSUP;
++}
++
++int plat_core_pos_by_mpidr(u_register_t mpidr)
++{
++	return (mpidr & MPIDR_AFFINITY_MASK) == 0U ? 0 : -1;
++}
++
++const unsigned char *plat_get_power_domain_tree_desc(void)
++{
++	static const unsigned char topology[] = { 1, PLATFORM_CORE_COUNT };
++
++	return topology;
++}
++
++bool plat_ic_has_interrupt_type(unsigned int type)
++{
++	return false;
++}
++
++uint32_t plat_ic_get_pending_interrupt_type(void)
++{
++	return INTR_TYPE_INVAL;
++}
+diff --git a/plat/tiger/tiger_boot.c b/plat/tiger/tiger_boot.c
+new file mode 100644
+index 0000000..d70c0eb
+--- /dev/null
++++ b/plat/tiger/tiger_boot.c
+@@ -0,0 +1,168 @@
++/* SPDX-License-Identifier: BSD-3-Clause */
++
++#include <arch_helpers.h>
++#include <bl1/bl1.h>
++#include <common/bl_common.h>
++#include <common/debug.h>
++#include <common/desc_image_load.h>
++#include <lib/xlat_tables/xlat_tables_v2.h>
++#include <plat/common/platform.h>
++#include <platform_def.h>
++
++#include "tiger.h"
++
++static void tiger_map_boot_regions(void)
++{
++	const mmap_region_t regions[] = {
++		MAP_REGION_FLAT(TIGER_BOOT_RAM_BASE,
++				TIGER_BOOT_RAM_LIMIT - TIGER_BOOT_RAM_BASE,
++				MT_MEMORY | MT_RW | MT_SECURE),
++		MAP_REGION_FLAT(TIGER_UART_BASE, TIGER_UART_SIZE,
++				MT_DEVICE | MT_RW | MT_SECURE),
++		MAP_REGION_FLAT(TIGER_FIP_BASE, TIGER_FIP_CAPACITY,
++				MT_RO_DATA | MT_SECURE),
++#if defined(IMAGE_BL1)
++		MAP_REGION_FLAT(BL_CODE_BASE, BL1_CODE_END - BL_CODE_BASE,
++				MT_CODE | MT_SECURE),
++		MAP_REGION_FLAT(BL1_RO_DATA_BASE,
++				BL1_RO_DATA_END - BL1_RO_DATA_BASE,
++				MT_RO_DATA | MT_SECURE),
++#else
++		MAP_REGION_FLAT(BL_CODE_BASE, BL_CODE_END - BL_CODE_BASE,
++				MT_CODE | MT_SECURE),
++		MAP_REGION_FLAT(BL_RO_DATA_BASE, BL_RO_DATA_END - BL_RO_DATA_BASE,
++				MT_RO_DATA | MT_SECURE),
++#endif
++		{0}
++	};
++
++	mmap_add(regions);
++	init_xlat_tables();
++}
++
++#if defined(IMAGE_BL1)
++void __dead2 tiger_fip_read_abort(unsigned long esr, unsigned long far)
++{
++	ERROR("TIGER BL1: FIP read aborted at 0x%lx (ESR_EL3=0x%lx)\n",
++	      far, esr);
++	tiger_park();
++}
++
++static meminfo_t bl1_layout = {
++	.total_base = TIGER_BOOT_RAM_BASE,
++	.total_size = TIGER_BOOT_RAM_LIMIT - TIGER_BOOT_RAM_BASE,
++};
++
++static meminfo_t bl2_layout = {
++	.total_base = BL2_BASE,
++	.total_size = TIGER_BOOT_RAM_LIMIT - BL2_BASE,
++};
++
++meminfo_t *bl1_plat_sec_mem_layout(void)
++{
++	return &bl1_layout;
++}
++
++void bl1_early_platform_setup(void)
++{
++	tiger_console_init();
++	NOTICE("TIGER BL1: entered EL%u\n", get_current_el());
++}
++
++void bl1_plat_arch_setup(void)
++{
++	tiger_map_boot_regions();
++	enable_mmu_el3(0U);
++}
++
++void bl1_platform_setup(void)
++{
++	tiger_io_setup();
++}
++
++int bl1_plat_handle_post_image_load(unsigned int image_id)
++{
++	image_desc_t *image;
++
++	if (image_id == BL2_IMAGE_ID) {
++		image = bl1_plat_get_image_desc(image_id);
++		image->ep_info.args.arg1 = (uintptr_t)&bl2_layout;
++		flush_dcache_range((uintptr_t)&bl2_layout, sizeof(bl2_layout));
++		NOTICE("TIGER BL1: BL2 loaded at 0x%lx (%u bytes)\n",
++		       (unsigned long)image->image_info.image_base,
++		       image->image_info.image_size);
++	}
++	return 0;
++}
++#else
++static bl_mem_params_node_t bl2_images[] = {
++	{
++		.image_id = BL31_IMAGE_ID,
++		SET_STATIC_PARAM_HEAD(ep_info, PARAM_EP, VERSION_2,
++				      entry_point_info_t,
++				      SECURE | EXECUTABLE | EP_FIRST_EXE),
++		.ep_info.pc = BL31_BASE,
++		.ep_info.spsr = SPSR_64(MODE_EL3, MODE_SP_ELX,
++				       DISABLE_ALL_EXCEPTIONS),
++		SET_STATIC_PARAM_HEAD(image_info, PARAM_IMAGE_BINARY,
++				      VERSION_2, image_info_t,
++				      IMAGE_ATTRIB_PLAT_SETUP),
++		.image_info.image_base = BL31_BASE,
++		.image_info.image_max_size = BL31_LIMIT - BL31_BASE,
++		.next_handoff_image_id = INVALID_IMAGE_ID,
++	},
++};
++
++REGISTER_BL_IMAGE_DESCS(bl2_images);
++
++void bl2_early_platform_setup2(u_register_t arg0, u_register_t arg1,
++			       u_register_t arg2, u_register_t arg3)
++{
++	const meminfo_t *layout = (const meminfo_t *)arg1;
++
++	tiger_console_init();
++	NOTICE("TIGER BL2: entered EL%u\n", get_current_el());
++	if ((arg1 < BL1_RW_BASE) || (arg1 > BL1_RW_LIMIT - sizeof(*layout)) ||
++	    (layout->total_base != BL2_BASE) ||
++	    (layout->total_size != TIGER_BOOT_RAM_LIMIT - BL2_BASE)) {
++		ERROR("TIGER BL2: invalid memory layout from BL1\n");
++		tiger_park();
++	}
++}
++
++void bl2_plat_arch_setup(void)
++{
++	tiger_map_boot_regions();
++	enable_mmu_el1(0U);
++}
++
++void bl2_platform_setup(void)
++{
++	tiger_io_setup();
++}
++
++bl_load_info_t *plat_get_bl_image_load_info(void)
++{
++	return get_bl_load_info_from_mem_params_desc();
++}
++
++bl_params_t *plat_get_next_bl_params(void)
++{
++	return get_next_bl_params_from_mem_params_desc();
++}
++
++void plat_flush_next_bl_params(void)
++{
++	flush_bl_params_desc();
++}
++
++int bl2_plat_handle_post_image_load(unsigned int image_id)
++{
++	const bl_mem_params_node_t *image = get_bl_mem_params_node(image_id);
++
++	NOTICE("TIGER BL2: BL31 loaded at 0x%lx (%u bytes)\n",
++	       (unsigned long)image->image_info.image_base,
++	       image->image_info.image_size);
++	return 0;
++}
++#endif
+diff --git a/plat/tiger/tiger_common.c b/plat/tiger/tiger_common.c
+new file mode 100644
+index 0000000..60f803c
+--- /dev/null
++++ b/plat/tiger/tiger_common.c
+@@ -0,0 +1,33 @@
++/* SPDX-License-Identifier: BSD-3-Clause */
++
++#include <common/debug.h>
++#include <drivers/arm/pl011.h>
++#include <drivers/console.h>
++#include <arch_helpers.h>
++#include <plat/common/platform.h>
++#include <platform_def.h>
++
++#include "tiger.h"
++
++static console_t uart;
++
++void tiger_console_init(void)
++{
++	if (console_pl011_register(TIGER_UART_BASE, TIGER_CLOCK_HZ,
++				   TIGER_UART_BAUD, &uart) == 0)
++		tiger_park();
++
++	console_set_scope(&uart, CONSOLE_FLAG_BOOT | CONSOLE_FLAG_CRASH);
++}
++
++unsigned int plat_get_syscnt_freq2(void)
++{
++	return TIGER_CLOCK_HZ;
++}
++
++void __dead2 tiger_park(void)
++{
++	console_flush();
++	for (;;)
++		wfe();
++}
+diff --git a/plat/tiger/tiger_helpers.S b/plat/tiger/tiger_helpers.S
+new file mode 100644
+index 0000000..0847c8c
+--- /dev/null
++++ b/plat/tiger/tiger_helpers.S
+@@ -0,0 +1,72 @@
++/* SPDX-License-Identifier: BSD-3-Clause */
++
++#include <asm_macros.S>
++#include <common/bl_common.h>
++#include <platform_def.h>
++
++	.globl	plat_my_core_pos
++	.globl	platform_mem_init
++
++func plat_my_core_pos
++	mov	x0, #0
++	ret
++endfunc plat_my_core_pos
++
++/* QEMU supplies initialized DDR before the primary core starts. */
++func platform_mem_init
++	ret
++endfunc platform_mem_init
++
++	.globl	plat_crash_console_init
++	.globl	plat_crash_console_putc
++	.globl	plat_crash_console_flush
++
++func plat_crash_console_init
++	mov_imm	x0, TIGER_UART_BASE
++	mov_imm	x1, TIGER_CLOCK_HZ
++	mov_imm	x2, TIGER_UART_BAUD
++	b	console_pl011_core_init
++endfunc plat_crash_console_init
++
++func plat_crash_console_putc
++	mov_imm	x1, TIGER_UART_BASE
++	b	console_pl011_core_putc
++endfunc plat_crash_console_putc
++
++func plat_crash_console_flush
++	mov_imm	x0, TIGER_UART_BASE
++	b	console_pl011_core_flush
++endfunc plat_crash_console_flush
++
++#if defined(IMAGE_BL1)
++	.globl	plat_report_exception
++
++/*
++ * BL1 performs synchronous FIP reads with its C stack in SP_EL0.
++ * The EL3 exception vector itself switches to SP_EL3. Only a synchronous
++ * external data abort in the FIP aperture takes the platform diagnostic.
++ */
++func plat_report_exception
++	cmp	x0, #SYNC_EXCEPTION_SP_EL0
++	b.ne	1f
++	mrs	x0, esr_el3
++	ubfx	x2, x0, #ESR_EC_SHIFT, #ESR_EC_LENGTH
++	cmp	x2, #EC_DABORT_CUR_EL
++	b.ne	1f
++	and	x2, x0, #0x3f
++	cmp	x2, #0x10		/* Synchronous external abort, not a table walk */
++	b.ne	1f
++	tbnz	x0, #10, 1f		/* FnV: FAR not valid */
++	mrs	x1, far_el3
++	mov_imm	x2, TIGER_FIP_BASE
++	sub	x2, x1, x2
++	mov_imm	x3, TIGER_FIP_CAPACITY
++	cmp	x2, x3
++	b.hs	1f
++
++	msr	spsel, #MODE_SP_EL0
++	b	tiger_fip_read_abort
++1:
++	ret
++endfunc plat_report_exception
++#endif
+diff --git a/plat/tiger/tiger_io.c b/plat/tiger/tiger_io.c
+new file mode 100644
+index 0000000..a9fce19
+--- /dev/null
++++ b/plat/tiger/tiger_io.c
+@@ -0,0 +1,130 @@
++/* SPDX-License-Identifier: BSD-3-Clause */
++
++#include <errno.h>
++#include <string.h>
++
++#include <common/debug.h>
++#include <drivers/io/io_driver.h>
++#include <drivers/io/io_fip.h>
++#include <drivers/io/io_memmap.h>
++#include <drivers/io/io_storage.h>
++#include <lib/mmio.h>
++#include <plat/common/platform.h>
++#include <platform_def.h>
++#include <tools_share/firmware_image_package.h>
++
++#include "tiger.h"
++
++#if defined(IMAGE_BL1)
++#define TIGER_LOAD_STAGE "BL1"
++#else
++#define TIGER_LOAD_STAGE "BL2"
++#endif
++
++static uintptr_t memmap_handle;
++static uintptr_t fip_handle;
++static io_block_spec_t fip_block = { .offset = TIGER_FIP_BASE };
++static const io_uuid_spec_t bl2_spec = { .uuid = UUID_TRUSTED_BOOT_FIRMWARE_BL2 };
++static const io_uuid_spec_t bl31_spec = { .uuid = UUID_EL3_RUNTIME_FIRMWARE_BL31 };
++static const uuid_t null_uuid;
++
++static uint64_t tiger_fip_span(void)
++{
++	const fip_toc_entry_t *entry = (const void *)
++			(TIGER_FIP_BASE + sizeof(fip_toc_header_t));
++	uint64_t toc_end = sizeof(fip_toc_header_t) + 3U * sizeof(*entry);
++	uint64_t end = toc_end;
++	bool found_bl2 = false, found_bl31 = false;
++	unsigned int i;
++
++	if (mmio_read_32(TIGER_FIP_BASE) != TOC_HEADER_NAME)
++		return 0;
++
++	/* This port packages exactly BL2 and BL31, with one end record. */
++	for (i = 0; i < 2U; ++i) {
++		uint64_t offset = entry[i].offset_address;
++		uint64_t size = entry[i].size;
++
++		if ((offset < end) || (offset > TIGER_FIP_CAPACITY) ||
++		    (size == 0U) || (size > TIGER_FIP_CAPACITY - offset))
++			return 0;
++
++		if (!found_bl2 &&
++		    (memcmp(&entry[i].uuid, &bl2_spec.uuid, sizeof(uuid_t)) == 0) &&
++		    (size <= BL2_LIMIT - BL2_BASE)) {
++			found_bl2 = true;
++		} else if (!found_bl31 &&
++		    (memcmp(&entry[i].uuid, &bl31_spec.uuid, sizeof(uuid_t)) == 0) &&
++		    (size <= BL31_LIMIT - BL31_BASE)) {
++			found_bl31 = true;
++		} else {
++			return 0;
++		}
++		end = offset + size;
++	}
++
++	if (!found_bl2 || !found_bl31 ||
++	    (memcmp(&entry[2].uuid, &null_uuid, sizeof(uuid_t)) != 0) ||
++	    (entry[2].offset_address != end) || (entry[2].size != 0U))
++		return 0;
++
++	/* The model maps one contiguous region of the actual file length. */
++	(void)mmio_read_8(TIGER_FIP_BASE + end - 1U);
++	return end;
++}
++
++void tiger_io_setup(void)
++{
++	const io_dev_connector_t *memmap;
++	const io_dev_connector_t *fip;
++
++	fip_block.length = tiger_fip_span();
++	if (fip_block.length == 0U) {
++		ERROR("TIGER %s: invalid FIP at 0x%lx\n",
++		      TIGER_LOAD_STAGE, (unsigned long)TIGER_FIP_BASE);
++		tiger_park();
++	}
++
++	if ((register_io_dev_memmap(&memmap) != 0) ||
++	    (io_dev_open(memmap, 0U, &memmap_handle) != 0) ||
++	    (register_io_dev_fip(&fip) != 0) ||
++	    (io_dev_open(fip, 0U, &fip_handle) != 0)) {
++		ERROR("TIGER %s: cannot initialize FIP I/O\n", TIGER_LOAD_STAGE);
++		tiger_park();
++	}
++
++	NOTICE("TIGER %s: FIP at 0x%lx, span %lu bytes\n", TIGER_LOAD_STAGE,
++	       (unsigned long)fip_block.offset, (unsigned long)fip_block.length);
++}
++
++int plat_get_image_source(unsigned int image_id, uintptr_t *dev_handle,
++			  uintptr_t *image_spec)
++{
++	int rc;
++
++	switch (image_id) {
++	case FIP_IMAGE_ID:
++		*dev_handle = memmap_handle;
++		*image_spec = (uintptr_t)&fip_block;
++		return 0;
++	case BL2_IMAGE_ID:
++		*image_spec = (uintptr_t)&bl2_spec;
++		break;
++	case BL31_IMAGE_ID:
++		*image_spec = (uintptr_t)&bl31_spec;
++		break;
++	default:
++		return -ENOENT;
++	}
++
++	rc = io_dev_init(fip_handle, FIP_IMAGE_ID);
++	if (rc == 0)
++		*dev_handle = fip_handle;
++	return rc;
++}
++
++void __dead2 plat_error_handler(int err)
++{
++	ERROR("TIGER %s: image load stopped (%d)\n", TIGER_LOAD_STAGE, err);
++	tiger_park();
++}
