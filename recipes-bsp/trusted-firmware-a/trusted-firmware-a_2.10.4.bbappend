@@ -1,6 +1,6 @@
 FILESEXTRAPATHS:prepend := "${THISDIR}/${PN}:"
 
-SRC_URI:append:tiger-aarch64 = " file://0001-plat-add-Tiger-early-TF-A-boot-path.patch"
+SRC_URI:append:tiger-aarch64 = " file://0001-plat-add-tiger-early-TF-A-boot-path.patch"
 
 COMPATIBLE_MACHINE:tiger-aarch64 = "^tiger-aarch64$"
 TFA_PLATFORM:tiger-aarch64 = "tiger"
