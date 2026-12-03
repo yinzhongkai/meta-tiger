@@ -6,11 +6,11 @@ Subject: [PATCH] T-019: arm: add optional read-only FIP to Tiger
 Map the byte extent of a separate firmware package at 0x0a000000. Keep raw BIOS at the existing ROM address and leave the FIP window unmapped when no image is specified.
 Upstream-Status: Inappropriate [project-specific teaching platform]
 ---
- hw/arm/tiger.c | 101 +++++++++++++++++++++++++++++++++++++++++++++++++
- 1 file changed, 101 insertions(+)
+ hw/arm/tiger.c | 96 ++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 96 insertions(+)
 
 diff --git a/hw/arm/tiger.c b/hw/arm/tiger.c
-index 1b113dd4e..a59abea28 100644
+index 1b113dd4e..0bac2b453 100644
 --- a/hw/arm/tiger.c
 +++ b/hw/arm/tiger.c
 @@ -7,6 +7,7 @@
@@ -21,7 +21,7 @@ index 1b113dd4e..a59abea28 100644
  #include "exec/address-spaces.h"
  #include "hw/arm/boot.h"
  #include "hw/boards.h"
-@@ -28,14 +29,107 @@ OBJECT_DECLARE_SIMPLE_TYPE(TigerMachineState, TIGER_MACHINE)
+@@ -28,14 +29,103 @@ OBJECT_DECLARE_SIMPLE_TYPE(TigerMachineState, TIGER_MACHINE)
  #define TIGER_RAM_SIZE GiB
  #define TIGER_UART_BASE 0x09000000ULL
  #define TIGER_CLOCK_HZ 24000000
@@ -85,25 +85,24 @@ index 1b113dd4e..a59abea28 100644
 +        error_report_err(err);
 +        exit(1);
 +    }
++
 +    if (fstat(fd, &st) < 0) {
-+        error_report("tiger: cannot stat FIP image '%s': %s",
-+                     s->fip_path, strerror(errno));
++        error_report("tiger: cannot stat FIP image '%s': %s", s->fip_path, strerror(errno));
 +        exit(1);
 +    }
++
 +    if (!S_ISREG(st.st_mode)) {
-+        error_report("tiger: FIP image '%s' must be a regular file",
-+                     s->fip_path);
++        error_report("tiger: FIP image '%s' must be a regular file", s->fip_path);
 +        exit(1);
 +    }
++
 +    if (st.st_size <= 0 || st.st_size > TIGER_FIP_CAPACITY) {
-+        error_report("tiger: FIP image '%s' must contain 1 to %u bytes",
-+                     s->fip_path, (unsigned int)TIGER_FIP_CAPACITY);
++        error_report("tiger: FIP image '%s' must contain 1 to %u bytes", s->fip_path, (unsigned int)TIGER_FIP_CAPACITY);
 +        exit(1);
 +    }
 +
 +    /* Copy once at initialization and expose only the file's bytes. */
-+    memory_region_init_rom(&s->fip, NULL, "tiger.fip", st.st_size,
-+                           &error_fatal);
++    memory_region_init_rom(&s->fip, NULL, "tiger.fip", st.st_size, &error_fatal);
 +    dest = memory_region_get_ram_ptr(&s->fip);
 +    remaining = st.st_size;
 +    while (remaining > 0) {
@@ -113,10 +112,7 @@ index 1b113dd4e..a59abea28 100644
 +            continue;
 +        }
 +        if (count <= 0) {
-+            error_report("tiger: cannot read FIP image '%s': %s",
-+                         s->fip_path,
-+                         count == 0 ? "unexpected end of file" :
-+                                      strerror(errno));
++            error_report("tiger: cannot read FIP image '%s': %s", s->fip_path, count == 0 ? "unexpected end of file" : strerror(errno));
 +            exit(1);
 +        }
 +        dest += count;
@@ -129,7 +125,7 @@ index 1b113dd4e..a59abea28 100644
  static void tiger_init(MachineState *ms)
  {
      TigerMachineState *s = TIGER_MACHINE(ms);
-@@ -85,6 +179,8 @@ static void tiger_init(MachineState *ms)
+@@ -85,6 +175,8 @@ static void tiger_init(MachineState *ms)
          exit(1);
      }
  
@@ -138,14 +134,13 @@ index 1b113dd4e..a59abea28 100644
      cpu = ARM_CPU(object_new(ms->cpu_type));
      object_property_set_bool(OBJECT(cpu), "has_el2", true, &error_fatal);
      object_property_set_bool(OBJECT(cpu), "has_el3", true, &error_fatal);
-@@ -138,12 +234,17 @@ static void tiger_class_init(ObjectClass *oc, void *data)
+@@ -138,12 +230,16 @@ static void tiger_class_init(ObjectClass *oc, void *data)
      mc->no_cdrom = true;
      mc->no_floppy = true;
      mc->no_parallel = true;
 +
 +    object_class_property_add_str(oc, "fip", tiger_get_fip, tiger_set_fip);
-+    object_class_property_set_description(oc, "fip",
-+                                         "Path to the read-only FIP image");
++    object_class_property_set_description(oc, "fip", "Path to the read-only FIP image");
  }
  
  static const TypeInfo tiger_machine_type = {
