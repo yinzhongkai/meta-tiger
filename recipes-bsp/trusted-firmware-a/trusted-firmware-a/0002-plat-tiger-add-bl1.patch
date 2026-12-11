@@ -1,0 +1,129 @@
+From 51db672af70a48340b092ed90daf3136f91b4b14 Mon Sep 17 00:00:00 2001
+From: "zhongkai.yin" <yinzhongkai@yeah.net>
+Date: Fri, 4 Dec 2026 21:34:43 +0800
+Subject: [PATCH 2/4] plat: tiger: add BL1
+
+Set up EL3 mappings and load BL2 from FIP. Keep the synchronous FIP data-abort handler with the BL1 sources.
+
+Upstream-Status: Inappropriate [project-specific QEMU tiger teaching platform]
+---
+ plat/tiger/bl1/bl1_read_abort.S | 36 ++++++++++++++++++
+ plat/tiger/bl1/bl1_setup.c      | 66 +++++++++++++++++++++++++++++++++
+ 2 files changed, 102 insertions(+)
+ create mode 100644 plat/tiger/bl1/bl1_read_abort.S
+ create mode 100644 plat/tiger/bl1/bl1_setup.c
+
+diff --git a/plat/tiger/bl1/bl1_read_abort.S b/plat/tiger/bl1/bl1_read_abort.S
+new file mode 100644
+index 0000000..0719e59
+--- /dev/null
++++ b/plat/tiger/bl1/bl1_read_abort.S
+@@ -0,0 +1,36 @@
++/* SPDX-License-Identifier: BSD-3-Clause */
++
++#include <asm_macros.S>
++#include <common/bl_common.h>
++#include <plat_def.h>
++
++	.globl	plat_report_exception
++
++/*
++ * BL1 performs synchronous FIP reads with its C stack in SP_EL0.
++ * The EL3 exception vector itself switches to SP_EL3. Only a synchronous
++ * external data abort in the FIP aperture takes the platform diagnostic.
++ */
++func plat_report_exception
++	cmp	x0, #SYNC_EXCEPTION_SP_EL0
++	b.ne	1f
++	mrs	x0, esr_el3
++	ubfx	x2, x0, #ESR_EC_SHIFT, #ESR_EC_LENGTH
++	cmp	x2, #EC_DABORT_CUR_EL
++	b.ne	1f
++	and	x2, x0, #0x3f
++	cmp	x2, #0x10		/* Synchronous external abort, not a table walk */
++	b.ne	1f
++	tbnz	x0, #10, 1f		/* FnV: FAR not valid */
++	mrs	x1, far_el3
++	mov_imm	x2, FIP_WINDOW_BASE
++	sub	x2, x1, x2
++	mov_imm	x3, FIP_WINDOW_CAPACITY
++	cmp	x2, x3
++	b.hs	1f
++
++	msr	spsel, #MODE_SP_EL0
++	b	bl1_read_abort
++1:
++	ret
++endfunc plat_report_exception
+diff --git a/plat/tiger/bl1/bl1_setup.c b/plat/tiger/bl1/bl1_setup.c
+new file mode 100644
+index 0000000..25ed71d
+--- /dev/null
++++ b/plat/tiger/bl1/bl1_setup.c
+@@ -0,0 +1,66 @@
++/* SPDX-License-Identifier: BSD-3-Clause */
++
++#include <arch_helpers.h>
++#include <bl1/bl1.h>
++#include <common/bl_common.h>
++#include <common/debug.h>
++#include <lib/xlat_tables/xlat_tables_v2.h>
++#include <plat/common/platform.h>
++#include <plat_def.h>
++
++#include "io_fip.h"
++#include "plat_private.h"
++
++const char load_stage[] = "BL1";
++
++/* Called by the exception entry in bl1_read_abort.S. */
++void __dead2 bl1_read_abort(unsigned long esr, unsigned long far)
++{
++	ERROR("TIGER BL1: FIP read aborted at 0x%lx (ESR_EL3=0x%lx)\n", far, esr);
++	plat_park();
++}
++
++static meminfo_t bl1_layout = {
++	.total_base = BOOT_RAM_BASE,
++	.total_size = BOOT_RAM_LIMIT - BOOT_RAM_BASE,
++};
++
++static meminfo_t bl2_layout = {
++	.total_base = BL2_BASE,
++	.total_size = BOOT_RAM_LIMIT - BL2_BASE,
++};
++
++meminfo_t *bl1_plat_sec_mem_layout(void)
++{
++	return &bl1_layout;
++}
++
++void bl1_early_platform_setup(void)
++{
++	plat_console_init();
++	NOTICE("TIGER BL1: entered EL%u\n", get_current_el());
++}
++
++void bl1_plat_arch_setup(void)
++{
++	plat_map_boot_regions(BL_CODE_BASE, BL1_CODE_END, BL1_RO_DATA_BASE, BL1_RO_DATA_END);
++	enable_mmu_el3(0U);
++}
++
++void bl1_platform_setup(void)
++{
++	io_fip_setup();
++}
++
++int bl1_plat_handle_post_image_load(unsigned int image_id)
++{
++	image_desc_t *image;
++
++	if (image_id == BL2_IMAGE_ID) {
++		image = bl1_plat_get_image_desc(image_id);
++		image->ep_info.args.arg1 = (uintptr_t)&bl2_layout;
++		flush_dcache_range((uintptr_t)&bl2_layout, sizeof(bl2_layout));
++		NOTICE("TIGER BL1: BL2 loaded at 0x%lx (%u bytes)\n", (unsigned long)image->image_info.image_base, image->image_info.image_size);
++	}
++	return 0;
++}

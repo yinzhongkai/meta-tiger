@@ -1,0 +1,373 @@
+From 7b76034083f3f50d70140417d5779fff89ea013d Mon Sep 17 00:00:00 2001
+From: "zhongkai.yin" <yinzhongkai@yeah.net>
+Date: Fri, 4 Dec 2026 21:34:43 +0800
+Subject: [PATCH 1/4] plat: tiger: add common platform support
+
+Lay out the board memory, console, address translation and read-only FIP I/O used by the boot images.
+
+Upstream-Status: Inappropriate [project-specific QEMU tiger teaching platform]
+---
+ plat/tiger/common/io_fip.c        | 118 ++++++++++++++++++++++++++++++
+ plat/tiger/common/plat.S          |  38 ++++++++++
+ plat/tiger/common/plat.c          |  48 ++++++++++++
+ plat/tiger/include/io_fip.h       |  11 +++
+ plat/tiger/include/plat_def.h     |  51 +++++++++++++
+ plat/tiger/include/plat_macros.S  |  10 +++
+ plat/tiger/include/plat_private.h |  13 ++++
+ plat/tiger/include/platform_def.h |   9 +++
+ 8 files changed, 298 insertions(+)
+ create mode 100644 plat/tiger/common/io_fip.c
+ create mode 100644 plat/tiger/common/plat.S
+ create mode 100644 plat/tiger/common/plat.c
+ create mode 100644 plat/tiger/include/io_fip.h
+ create mode 100644 plat/tiger/include/plat_def.h
+ create mode 100644 plat/tiger/include/plat_macros.S
+ create mode 100644 plat/tiger/include/plat_private.h
+ create mode 100644 plat/tiger/include/platform_def.h
+
+diff --git a/plat/tiger/common/io_fip.c b/plat/tiger/common/io_fip.c
+new file mode 100644
+index 0000000..f90ef67
+--- /dev/null
++++ b/plat/tiger/common/io_fip.c
+@@ -0,0 +1,118 @@
++/* SPDX-License-Identifier: BSD-3-Clause */
++
++#include <common/debug.h>
++#include <drivers/io/io_driver.h>
++#include <drivers/io/io_fip.h>
++#include <drivers/io/io_memmap.h>
++#include <drivers/io/io_storage.h>
++#include <errno.h>
++#include <lib/mmio.h>
++#include <plat/common/platform.h>
++#include <plat_def.h>
++#include <string.h>
++#include <tools_share/firmware_image_package.h>
++
++#include "io_fip.h"
++#include "plat_private.h"
++
++#define FIP_IMAGE_COUNT 2U
++
++static uintptr_t memmap_handle;
++static uintptr_t fip_handle;
++static io_block_spec_t fip_block = { .offset = FIP_WINDOW_BASE };
++static const io_uuid_spec_t bl2_spec = { .uuid = UUID_TRUSTED_BOOT_FIRMWARE_BL2 };
++static const io_uuid_spec_t bl31_spec = { .uuid = UUID_EL3_RUNTIME_FIRMWARE_BL31 };
++static const uuid_t null_uuid;
++
++static uint64_t io_fip_span(void)
++{
++	const fip_toc_entry_t *entry = (const void *) (FIP_WINDOW_BASE + sizeof(fip_toc_header_t));
++	const fip_toc_entry_t *end_entry = &entry[FIP_IMAGE_COUNT];
++	uint64_t toc_end = sizeof(fip_toc_header_t) + (FIP_IMAGE_COUNT + 1U) * sizeof(*entry);
++	uint64_t end = toc_end;
++	bool found_bl2 = false, found_bl31 = false;
++	unsigned int i;
++
++	if (mmio_read_32(FIP_WINDOW_BASE) != TOC_HEADER_NAME)
++		return 0;
++
++	/* This port packages exactly BL2 and BL31, with one end record. */
++	for (i = 0; i < FIP_IMAGE_COUNT; ++i) {
++		uint64_t offset = entry[i].offset_address;
++		uint64_t size = entry[i].size;
++
++		if ((offset < end) || (offset > FIP_WINDOW_CAPACITY) || (size == 0U) || (size > FIP_WINDOW_CAPACITY - offset))
++			return 0;
++
++		if (!found_bl2 && (memcmp(&entry[i].uuid, &bl2_spec.uuid, sizeof(uuid_t)) == 0) && (size <= BL2_LIMIT - BL2_BASE)) {
++			found_bl2 = true;
++		} else if (!found_bl31 && (memcmp(&entry[i].uuid, &bl31_spec.uuid, sizeof(uuid_t)) == 0) && (size <= BL31_LIMIT - BL31_BASE)) {
++			found_bl31 = true;
++		} else {
++			return 0;
++		}
++		end = offset + size;
++	}
++
++	if (!found_bl2 || !found_bl31 ||
++	    (memcmp(&end_entry->uuid, &null_uuid, sizeof(uuid_t)) != 0) ||
++	    (end_entry->offset_address != end) || (end_entry->size != 0U))
++		return 0;
++
++	/* The model maps one contiguous region of the actual file length. */
++	(void)mmio_read_8(FIP_WINDOW_BASE + end - 1U);
++	return end;
++}
++
++void io_fip_setup(void)
++{
++	const io_dev_connector_t *memmap;
++	const io_dev_connector_t *fip;
++
++	fip_block.length = io_fip_span();
++	if (fip_block.length == 0U) {
++		ERROR("TIGER %s: invalid FIP at 0x%lx\n", load_stage, (unsigned long)FIP_WINDOW_BASE);
++		plat_park();
++	}
++
++	if ((register_io_dev_memmap(&memmap) != 0) ||
++	    (io_dev_open(memmap, 0U, &memmap_handle) != 0) ||
++	    (register_io_dev_fip(&fip) != 0) ||
++	    (io_dev_open(fip, 0U, &fip_handle) != 0)) {
++		ERROR("TIGER %s: cannot initialize FIP I/O\n", load_stage);
++		plat_park();
++	}
++
++	NOTICE("TIGER %s: FIP at 0x%lx, span %lu bytes\n", load_stage, (unsigned long)fip_block.offset, (unsigned long)fip_block.length);
++}
++
++int plat_get_image_source(unsigned int image_id, uintptr_t *dev_handle, uintptr_t *image_spec)
++{
++	int rc;
++
++	switch (image_id) {
++	case FIP_IMAGE_ID:
++		*dev_handle = memmap_handle;
++		*image_spec = (uintptr_t)&fip_block;
++		return 0;
++	case BL2_IMAGE_ID:
++		*image_spec = (uintptr_t)&bl2_spec;
++		break;
++	case BL31_IMAGE_ID:
++		*image_spec = (uintptr_t)&bl31_spec;
++		break;
++	default:
++		return -ENOENT;
++	}
++
++	rc = io_dev_init(fip_handle, FIP_IMAGE_ID);
++	if (rc == 0)
++		*dev_handle = fip_handle;
++	return rc;
++}
++
++void __dead2 plat_error_handler(int err)
++{
++	ERROR("TIGER %s: image load stopped (%d)\n", load_stage, err);
++	plat_park();
++}
+diff --git a/plat/tiger/common/plat.S b/plat/tiger/common/plat.S
+new file mode 100644
+index 0000000..39357ee
+--- /dev/null
++++ b/plat/tiger/common/plat.S
+@@ -0,0 +1,38 @@
++/* SPDX-License-Identifier: BSD-3-Clause */
++
++#include <asm_macros.S>
++#include <plat_def.h>
++
++	.globl	plat_my_core_pos
++	.globl	platform_mem_init
++
++func plat_my_core_pos
++	mov	x0, #0
++	ret
++endfunc plat_my_core_pos
++
++/* QEMU supplies initialized DDR before the primary core starts. */
++func platform_mem_init
++	ret
++endfunc platform_mem_init
++
++	.globl	plat_crash_console_init
++	.globl	plat_crash_console_putc
++	.globl	plat_crash_console_flush
++
++func plat_crash_console_init
++	mov_imm	x0, UART_BASE
++	mov_imm	x1, UART_CLK_HZ
++	mov_imm	x2, UART_BAUD
++	b	console_pl011_core_init
++endfunc plat_crash_console_init
++
++func plat_crash_console_putc
++	mov_imm	x1, UART_BASE
++	b	console_pl011_core_putc
++endfunc plat_crash_console_putc
++
++func plat_crash_console_flush
++	mov_imm	x0, UART_BASE
++	b	console_pl011_core_flush
++endfunc plat_crash_console_flush
+diff --git a/plat/tiger/common/plat.c b/plat/tiger/common/plat.c
+new file mode 100644
+index 0000000..833209c
+--- /dev/null
++++ b/plat/tiger/common/plat.c
+@@ -0,0 +1,48 @@
++/* SPDX-License-Identifier: BSD-3-Clause */
++
++#include <arch_helpers.h>
++#include <common/debug.h>
++#include <drivers/arm/pl011.h>
++#include <drivers/console.h>
++#include <lib/xlat_tables/xlat_tables_v2.h>
++#include <plat/common/platform.h>
++#include <plat_def.h>
++
++#include "plat_private.h"
++
++static console_t uart;
++
++void plat_console_init(void)
++{
++	if (console_pl011_register(UART_BASE, UART_CLK_HZ, UART_BAUD, &uart) == 0)
++		plat_park();
++
++	console_set_scope(&uart, CONSOLE_FLAG_BOOT | CONSOLE_FLAG_CRASH);
++}
++
++unsigned int plat_get_syscnt_freq2(void)
++{
++	return SYSTEM_COUNTER_CLK_HZ;
++}
++
++void __dead2 plat_park(void)
++{
++	console_flush();
++	for (;;)
++		wfe();
++}
++
++void plat_map_boot_regions(uintptr_t code_base, uintptr_t code_end, uintptr_t rodata_base, uintptr_t rodata_end)
++{
++	const mmap_region_t regions[] = {
++		MAP_REGION_FLAT(BOOT_RAM_BASE, BOOT_RAM_LIMIT - BOOT_RAM_BASE, MT_MEMORY | MT_RW | MT_SECURE),
++		MAP_REGION_FLAT(UART_BASE, UART_SIZE, MT_DEVICE | MT_RW | MT_SECURE),
++		MAP_REGION_FLAT(FIP_WINDOW_BASE, FIP_WINDOW_CAPACITY, MT_RO_DATA | MT_SECURE),
++		MAP_REGION_FLAT(code_base, code_end - code_base, MT_CODE | MT_SECURE),
++		MAP_REGION_FLAT(rodata_base, rodata_end - rodata_base, MT_RO_DATA | MT_SECURE),
++		{0}
++	};
++
++	mmap_add(regions);
++	init_xlat_tables();
++}
+diff --git a/plat/tiger/include/io_fip.h b/plat/tiger/include/io_fip.h
+new file mode 100644
+index 0000000..7e078b2
+--- /dev/null
++++ b/plat/tiger/include/io_fip.h
+@@ -0,0 +1,11 @@
++/* SPDX-License-Identifier: BSD-3-Clause */
++
++#ifndef PLAT_IO_FIP_H
++#define PLAT_IO_FIP_H
++
++/* Each image linking the FIP loader supplies its own boot-stage label. */
++extern const char load_stage[];
++
++void io_fip_setup(void);
++
++#endif
+diff --git a/plat/tiger/include/plat_def.h b/plat/tiger/include/plat_def.h
+new file mode 100644
+index 0000000..0b3911d
+--- /dev/null
++++ b/plat/tiger/include/plat_def.h
+@@ -0,0 +1,51 @@
++/* SPDX-License-Identifier: BSD-3-Clause */
++
++#ifndef PLAT_DEF_H
++#define PLAT_DEF_H
++
++#include <arch.h>
++#include <common/tbbr/tbbr_img_def.h>
++#include <lib/utils_def.h>
++#include <plat/common/common_def.h>
++
++#define PLATFORM_CORE_COUNT		U(1)
++#define PLATFORM_STACK_SIZE		U(0x1000)
++#define CACHE_WRITEBACK_GRANULE		U(64)
++
++/* Architected system counter frequency. */
++#define SYSTEM_COUNTER_CLK_HZ		U(24000000)
++
++#define PLAT_MAX_PWR_LVL		U(1)
++#define PLAT_NUM_PWR_DOMAINS		U(2)
++#define PLAT_MAX_RET_STATE		U(1)
++#define PLAT_MAX_OFF_STATE		U(2)
++
++#define PLAT_PHY_ADDR_SPACE_SIZE	(ULL(1) << 32)
++#define PLAT_VIRT_ADDR_SPACE_SIZE	(ULL(1) << 32)
++#define MAX_XLAT_TABLES			U(8)
++#define MAX_MMAP_REGIONS		U(8)
++#define MAX_IO_DEVICES			U(2)
++#define MAX_IO_HANDLES			U(4)
++
++#define UART_BASE			UL(0x09000000)
++#define UART_SIZE			UL(0x1000)
++#define UART_CLK_HZ			U(24000000)
++#define UART_BAUD			U(115200)
++
++#define FIP_WINDOW_BASE			UL(0x0a000000)
++#define FIP_WINDOW_CAPACITY		UL(0x01000000)
++
++/* All writable boot allocations stay within the model's existing DDR. */
++#define BOOT_RAM_BASE			UL(0x40000000)
++#define BOOT_RAM_LIMIT			UL(0x41000000)
++
++#define BL1_RO_BASE			UL(0x0)
++#define BL1_RO_LIMIT			UL(0x00100000)
++#define BL1_RW_BASE			BOOT_RAM_BASE
++#define BL1_RW_LIMIT			UL(0x40100000)
++#define BL2_BASE			BL1_RW_LIMIT
++#define BL2_LIMIT			UL(0x40400000)
++#define BL31_BASE			BL2_LIMIT
++#define BL31_LIMIT			UL(0x40800000)
++
++#endif
+diff --git a/plat/tiger/include/plat_macros.S b/plat/tiger/include/plat_macros.S
+new file mode 100644
+index 0000000..efc16ed
+--- /dev/null
++++ b/plat/tiger/include/plat_macros.S
+@@ -0,0 +1,10 @@
++/* SPDX-License-Identifier: BSD-3-Clause */
++
++#ifndef PLAT_MACROS_S
++#define PLAT_MACROS_S
++
++/* The model has no platform-specific crash registers to dump. */
++	.macro plat_crash_print_regs
++	.endm
++
++#endif
+diff --git a/plat/tiger/include/plat_private.h b/plat/tiger/include/plat_private.h
+new file mode 100644
+index 0000000..b8642af
+--- /dev/null
++++ b/plat/tiger/include/plat_private.h
+@@ -0,0 +1,13 @@
++/* SPDX-License-Identifier: BSD-3-Clause */
++
++#ifndef PLAT_PRIVATE_H
++#define PLAT_PRIVATE_H
++
++#include <lib/utils_def.h>
++#include <stdint.h>
++
++void plat_console_init(void);
++void plat_map_boot_regions(uintptr_t code_base, uintptr_t code_end, uintptr_t rodata_base, uintptr_t rodata_end);
++void __dead2 plat_park(void);
++
++#endif
+diff --git a/plat/tiger/include/platform_def.h b/plat/tiger/include/platform_def.h
+new file mode 100644
+index 0000000..e8710bc
+--- /dev/null
++++ b/plat/tiger/include/platform_def.h
+@@ -0,0 +1,9 @@
++/* SPDX-License-Identifier: BSD-3-Clause */
++
++#ifndef PLATFORM_DEF_H
++#define PLATFORM_DEF_H
++
++/* TF-A's common code includes this header by name. */
++#include <plat_def.h>
++
++#endif

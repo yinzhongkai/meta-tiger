@@ -1,0 +1,96 @@
+From bd6631f6df8d44e33ca7d671516cc0810216e08c Mon Sep 17 00:00:00 2001
+From: "zhongkai.yin" <yinzhongkai@yeah.net>
+Date: Fri, 4 Dec 2026 21:34:43 +0800
+Subject: [PATCH 3/4] plat: tiger: add BL2
+
+Set up secure EL1 mappings, describe BL31 for the generic image loader and pass its descriptor through BL1.
+
+Upstream-Status: Inappropriate [project-specific QEMU tiger teaching platform]
+---
+ plat/tiger/bl2/bl2_setup.c | 77 ++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 77 insertions(+)
+ create mode 100644 plat/tiger/bl2/bl2_setup.c
+
+diff --git a/plat/tiger/bl2/bl2_setup.c b/plat/tiger/bl2/bl2_setup.c
+new file mode 100644
+index 0000000..bdbc023
+--- /dev/null
++++ b/plat/tiger/bl2/bl2_setup.c
+@@ -0,0 +1,77 @@
++/* SPDX-License-Identifier: BSD-3-Clause */
++
++#include <arch_helpers.h>
++#include <common/bl_common.h>
++#include <common/debug.h>
++#include <common/desc_image_load.h>
++#include <lib/xlat_tables/xlat_tables_v2.h>
++#include <plat/common/platform.h>
++#include <plat_def.h>
++
++#include "io_fip.h"
++#include "plat_private.h"
++
++const char load_stage[] = "BL2";
++
++static bl_mem_params_node_t bl2_images[] = {
++	{
++		.image_id = BL31_IMAGE_ID,
++		SET_STATIC_PARAM_HEAD(ep_info, PARAM_EP, VERSION_2, entry_point_info_t, SECURE | EXECUTABLE | EP_FIRST_EXE),
++		.ep_info.pc = BL31_BASE,
++		.ep_info.spsr = SPSR_64(MODE_EL3, MODE_SP_ELX, DISABLE_ALL_EXCEPTIONS),
++		SET_STATIC_PARAM_HEAD(image_info, PARAM_IMAGE_BINARY, VERSION_2, image_info_t, IMAGE_ATTRIB_PLAT_SETUP),
++		.image_info.image_base = BL31_BASE,
++		.image_info.image_max_size = BL31_LIMIT - BL31_BASE,
++		.next_handoff_image_id = INVALID_IMAGE_ID,
++	},
++};
++
++REGISTER_BL_IMAGE_DESCS(bl2_images);
++
++void bl2_early_platform_setup2(u_register_t arg0, u_register_t arg1, u_register_t arg2, u_register_t arg3)
++{
++	const meminfo_t *layout = (const meminfo_t *)arg1;
++
++	plat_console_init();
++	NOTICE("TIGER BL2: entered EL%u\n", get_current_el());
++	if ((arg1 < BL1_RW_BASE) || (arg1 > BL1_RW_LIMIT - sizeof(*layout)) ||
++	    (layout->total_base != BL2_BASE) ||
++	    (layout->total_size != BOOT_RAM_LIMIT - BL2_BASE)) {
++		ERROR("TIGER BL2: invalid memory layout from BL1\n");
++		plat_park();
++	}
++}
++
++void bl2_plat_arch_setup(void)
++{
++	plat_map_boot_regions(BL_CODE_BASE, BL_CODE_END, BL_RO_DATA_BASE, BL_RO_DATA_END);
++	enable_mmu_el1(0U);
++}
++
++void bl2_platform_setup(void)
++{
++	io_fip_setup();
++}
++
++bl_load_info_t *plat_get_bl_image_load_info(void)
++{
++	return get_bl_load_info_from_mem_params_desc();
++}
++
++bl_params_t *plat_get_next_bl_params(void)
++{
++	return get_next_bl_params_from_mem_params_desc();
++}
++
++void plat_flush_next_bl_params(void)
++{
++	flush_bl_params_desc();
++}
++
++int bl2_plat_handle_post_image_load(unsigned int image_id)
++{
++	const bl_mem_params_node_t *image = get_bl_mem_params_node(image_id);
++
++	NOTICE("TIGER BL2: BL31 loaded at 0x%lx (%u bytes)\n", (unsigned long)image->image_info.image_base, image->image_info.image_size);
++	return 0;
++}

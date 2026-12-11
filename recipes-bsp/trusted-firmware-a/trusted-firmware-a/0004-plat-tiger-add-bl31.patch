@@ -1,0 +1,172 @@
+From bf6a68a8d0f81ef041b8c035b93f1424b189d3f9 Mon Sep 17 00:00:00 2001
+From: "zhongkai.yin" <yinzhongkai@yeah.net>
+Date: Fri, 4 Dec 2026 21:34:43 +0800
+Subject: [PATCH 4/4] plat: tiger: add BL31
+
+Validate the early handoff and stop before runtime services. Register the three image-specific source lists.
+
+Upstream-Status: Inappropriate [project-specific QEMU tiger teaching platform]
+---
+ plat/tiger/bl31/bl31_setup.c | 87 ++++++++++++++++++++++++++++++++++++
+ plat/tiger/platform.mk       | 58 ++++++++++++++++++++++++
+ 2 files changed, 145 insertions(+)
+ create mode 100644 plat/tiger/bl31/bl31_setup.c
+ create mode 100644 plat/tiger/platform.mk
+
+diff --git a/plat/tiger/bl31/bl31_setup.c b/plat/tiger/bl31/bl31_setup.c
+new file mode 100644
+index 0000000..6de201c
+--- /dev/null
++++ b/plat/tiger/bl31/bl31_setup.c
+@@ -0,0 +1,87 @@
++/* SPDX-License-Identifier: BSD-3-Clause */
++
++#include <arch_helpers.h>
++#include <bl31/interrupt_mgmt.h>
++#include <common/bl_common.h>
++#include <common/debug.h>
++#include <common/desc_image_load.h>
++#include <errno.h>
++#include <lib/psci/psci.h>
++#include <plat/common/platform.h>
++#include <plat_def.h>
++
++#include "plat_private.h"
++
++static bool bl31_handoff_in_bl2_ram(uintptr_t addr, size_t size)
++{
++	return (addr >= BL2_BASE) && (addr <= BL2_LIMIT - size);
++}
++
++void bl31_early_platform_setup2(u_register_t arg0, u_register_t arg1, u_register_t arg2, u_register_t arg3)
++{
++	const bl_params_t *params = (const bl_params_t *)arg0;
++	const bl_params_node_t *node;
++
++	plat_console_init();
++	NOTICE("TIGER BL31: entered EL%u\n", get_current_el());
++
++	if (!bl31_handoff_in_bl2_ram(arg0, sizeof(*params)) || (params->h.type != PARAM_BL_PARAMS) || (params->h.version != VERSION_2))
++		goto bad_handoff;
++
++	node = params->head;
++	if (!bl31_handoff_in_bl2_ram((uintptr_t)node, sizeof(*node)) ||
++	    (node->image_id != BL31_IMAGE_ID) || (node->next_params_info != NULL) ||
++	    !bl31_handoff_in_bl2_ram((uintptr_t)node->ep_info, sizeof(*node->ep_info)) ||
++	    (node->ep_info->pc != BL31_BASE))
++		goto bad_handoff;
++
++	NOTICE("TIGER BL31: handoff 0x%lx, entry 0x%lx; stopping before runtime services\n", (unsigned long)arg0, (unsigned long)node->ep_info->pc);
++	plat_park();
++
++bad_handoff:
++	ERROR("TIGER BL31: invalid BL2 handoff\n");
++	plat_park();
++}
++
++/* The standard BL31 image links these hooks. The cold path parks above. */
++void bl31_plat_arch_setup(void)
++{
++	plat_park();
++}
++
++void bl31_platform_setup(void)
++{
++	plat_park();
++}
++
++entry_point_info_t *bl31_plat_get_next_image_ep_info(unsigned int type)
++{
++	return NULL;
++}
++
++int plat_setup_psci_ops(uintptr_t entrypoint, const plat_psci_ops_t **ops)
++{
++	return -ENOTSUP;
++}
++
++int plat_core_pos_by_mpidr(u_register_t mpidr)
++{
++	return (mpidr & MPIDR_AFFINITY_MASK) == 0U ? 0 : -1;
++}
++
++const unsigned char *plat_get_power_domain_tree_desc(void)
++{
++	static const unsigned char topology[] = { 1, PLATFORM_CORE_COUNT };
++
++	return topology;
++}
++
++bool plat_ic_has_interrupt_type(unsigned int type)
++{
++	return false;
++}
++
++uint32_t plat_ic_get_pending_interrupt_type(void)
++{
++	return INTR_TYPE_INVAL;
++}
+diff --git a/plat/tiger/platform.mk b/plat/tiger/platform.mk
+new file mode 100644
+index 0000000..be68ba6
+--- /dev/null
++++ b/plat/tiger/platform.mk
+@@ -0,0 +1,58 @@
++# SPDX-License-Identifier: BSD-3-Clause
++
++# QEMU tiger is a single Cortex-A53 with a fixed cold reset address.
++ARM_ARCH_MAJOR := 8
++ARM_ARCH_MINOR := 0
++COLD_BOOT_SINGLE_CPU := 1
++PROGRAMMABLE_RESET_ADDRESS := 1
++RESET_TO_BL2 := 0
++RESET_TO_BL31 := 0
++USE_COHERENT_MEM := 0
++HW_ASSISTED_COHERENCY := 1
++CTX_INCLUDE_AARCH32_REGS := 0
++SEPARATE_CODE_AND_RODATA := 1
++NEED_BL33 := no
++
++TIGER_DIR := plat/tiger
++PLAT_INCLUDES += -I$(TIGER_DIR)/include
++
++include lib/xlat_tables_v2/xlat_tables.mk
++
++PLAT_BL_COMMON_SOURCES += \
++	$(TIGER_DIR)/common/plat.S \
++	drivers/arm/pl011/aarch64/pl011_console.S
++
++LOAD_SOURCES := \
++	$(TIGER_DIR)/common/io_fip.c \
++	drivers/io/io_storage.c \
++	drivers/io/io_memmap.c \
++	$(XLAT_TABLES_LIB_SRCS)
++
++BL1_SOURCES += \
++	$(LOAD_SOURCES) \
++	$(TIGER_DIR)/bl1/bl1_setup.c \
++	$(TIGER_DIR)/bl1/bl1_read_abort.S \
++	lib/cpus/aarch64/cortex_a53.S
++
++BL2_SOURCES += \
++	$(LOAD_SOURCES) \
++	$(TIGER_DIR)/bl2/bl2_setup.c \
++	common/desc_image_load.c
++
++BL31_SOURCES += \
++	$(TIGER_DIR)/bl31/bl31_setup.c \
++	lib/cpus/aarch64/cortex_a53.S \
++	plat/common/plat_psci_common.c \
++	$(XLAT_TABLES_LIB_SRCS)
++
++# Archive the upstream driver so the two io_fip.c files build separately.
++LIBIO_FIP_SRCS := drivers/io/io_fip.c
++$(eval $(call MAKE_LIB,io_fip))
++
++$(call IMG_ELF,bl1) $(call IMG_ELF,bl2): $(BUILD_PLAT)/lib/libio_fip.a
++
++# Build plat.c in its own archive so plat.S has a separate plat.o.
++LIBPLAT_C_SRCS := $(TIGER_DIR)/common/plat.c
++$(eval $(call MAKE_LIB,plat_c))
++
++$(call IMG_ELF,bl1) $(call IMG_ELF,bl2) $(call IMG_ELF,bl31): $(BUILD_PLAT)/lib/libplat_c.a
