@@ -1,0 +1,74 @@
+From c1cb02bc8b2149c62bc2aff53612c0396deb9c8a Mon Sep 17 00:00:00 2001
+From: book-yocto yocto-engineer <yocto-engineer@book-yocto.local>
+Date: Sun, 13 Dec 2026 18:34:51 +0800
+Subject: [PATCH] arm: tiger: keep the initial stack and RAM above TF-A
+
+Expose only the non-secure part of DDR to the allocator and MMU.
+Start the descending stack immediately below the BL33 load address.
+
+Upstream-Status: Inappropriate [book-yocto teaching platform]
+---
+ arch/arm/dts/tiger.dts        | 5 +++--
+ board/emulation/tiger/tiger.c | 2 +-
+ configs/tiger_defconfig       | 2 +-
+ include/configs/tiger.h       | 2 +-
+ 4 files changed, 6 insertions(+), 5 deletions(-)
+
+diff --git a/arch/arm/dts/tiger.dts b/arch/arm/dts/tiger.dts
+index 911e1a3..36209b0 100644
+--- a/arch/arm/dts/tiger.dts
++++ b/arch/arm/dts/tiger.dts
+@@ -15,9 +15,10 @@
+ 		stdout-path = "serial0:115200n8";
+ 	};
+ 
+-	memory@40000000 {
++	/* BL31 uses the low 16 MiB of DDR. Describe non-secure RAM only. */
++	memory@41000000 {
+ 		device_type = "memory";
+-		reg = <0x0 0x40000000 0x0 0x40000000>;
++		reg = <0x0 0x41000000 0x0 0x3f000000>;
+ 	};
+ 
+ 	uart0: serial@9000000 {
+diff --git a/board/emulation/tiger/tiger.c b/board/emulation/tiger/tiger.c
+index a110220..44e6dd8 100644
+--- a/board/emulation/tiger/tiger.c
++++ b/board/emulation/tiger/tiger.c
+@@ -16,7 +16,7 @@ static struct mm_region tiger_mem_map[] = {
+ 	{
+ 		.virt = CFG_SYS_SDRAM_BASE,
+ 		.phys = CFG_SYS_SDRAM_BASE,
+-		.size = SZ_1G,
++		.size = SZ_1G - SZ_16M,
+ 		.attrs = PTE_BLOCK_MEMTYPE(MT_NORMAL) | PTE_BLOCK_INNER_SHARE,
+ 	},
+ 	{ 0 }
+diff --git a/configs/tiger_defconfig b/configs/tiger_defconfig
+index ef8ecfb..047613c 100644
+--- a/configs/tiger_defconfig
++++ b/configs/tiger_defconfig
+@@ -4,7 +4,7 @@ CONFIG_TEXT_BASE=0x48000000
+ CONFIG_SYS_MALLOC_LEN=0x400000
+ CONFIG_NR_DRAM_BANKS=1
+ CONFIG_HAS_CUSTOM_SYS_INIT_SP_ADDR=y
+-CONFIG_CUSTOM_SYS_INIT_SP_ADDR=0x40200000
++CONFIG_CUSTOM_SYS_INIT_SP_ADDR=0x48000000
+ CONFIG_DEFAULT_DEVICE_TREE="tiger"
+ CONFIG_SYS_LOAD_ADDR=0x50000000
+ CONFIG_BOOTDELAY=-1
+diff --git a/include/configs/tiger.h b/include/configs/tiger.h
+index cd8cadb..09e6a62 100644
+--- a/include/configs/tiger.h
++++ b/include/configs/tiger.h
+@@ -2,6 +2,6 @@
+ #ifndef __CONFIG_TIGER_H
+ #define __CONFIG_TIGER_H
+ 
+-#define CFG_SYS_SDRAM_BASE	0x40000000
++#define CFG_SYS_SDRAM_BASE	0x41000000
+ 
+ #endif
+-- 
+2.43.0
+

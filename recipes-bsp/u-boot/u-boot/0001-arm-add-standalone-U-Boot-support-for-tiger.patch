@@ -1,0 +1,217 @@
+From 9b3865d1ef1efe1b993537d6178126bae32a58f7 Mon Sep 17 00:00:00 2001
+From: book-yocto yocto-engineer <yocto-engineer@book-yocto.local>
+Date: Sat, 12 Dec 2026 23:53:04 +0800
+Subject: [PATCH] arm: add standalone U-Boot support for tiger
+
+Upstream-Status: Inappropriate [book-yocto teaching platform]
+---
+ arch/arm/Kconfig                |  9 ++++++++
+ arch/arm/dts/Makefile           |  2 ++
+ arch/arm/dts/tiger.dts          | 29 ++++++++++++++++++++++++
+ board/emulation/tiger/Kconfig   | 12 ++++++++++
+ board/emulation/tiger/Makefile  |  2 ++
+ board/emulation/tiger/tiger.c   | 40 +++++++++++++++++++++++++++++++++
+ board/emulation/tiger/tiger.env |  1 +
+ configs/tiger_defconfig         | 19 ++++++++++++++++
+ include/configs/tiger.h         |  7 ++++++
+ 9 files changed, 121 insertions(+)
+ create mode 100644 arch/arm/dts/tiger.dts
+ create mode 100644 board/emulation/tiger/Kconfig
+ create mode 100644 board/emulation/tiger/Makefile
+ create mode 100644 board/emulation/tiger/tiger.c
+ create mode 100644 board/emulation/tiger/tiger.env
+ create mode 100644 configs/tiger_defconfig
+ create mode 100644 include/configs/tiger.h
+
+diff --git a/arch/arm/Kconfig b/arch/arm/Kconfig
+index d812685c..b0c09760 100644
+--- a/arch/arm/Kconfig
++++ b/arch/arm/Kconfig
+@@ -1049,6 +1049,14 @@ config ARCH_QEMU
+ 	imply USB_KEYBOARD
+ 	imply CMD_USB
+ 
++config ARCH_TIGER
++	bool "tiger QEMU platform"
++	select ARM64
++	select DM
++	select DM_SERIAL
++	select OF_CONTROL
++	select PL01X_SERIAL
++
+ config ARCH_RMOBILE
+ 	bool "Renesas ARM SoCs"
+ 	select DM
+@@ -2301,6 +2309,7 @@ source "board/broadcom/bcmns3/Kconfig"
+ source "board/cavium/thunderx/Kconfig"
+ source "board/eets/pdu001/Kconfig"
+ source "board/emulation/qemu-arm/Kconfig"
++source "board/emulation/tiger/Kconfig"
+ source "board/freescale/ls2080aqds/Kconfig"
+ source "board/freescale/ls2080ardb/Kconfig"
+ source "board/freescale/ls1088a/Kconfig"
+diff --git a/arch/arm/dts/Makefile b/arch/arm/dts/Makefile
+index 9d28a485..3f534f8a 100644
+--- a/arch/arm/dts/Makefile
++++ b/arch/arm/dts/Makefile
+@@ -1500,6 +1500,8 @@ dtb-$(CONFIG_TARGET_EA_LPC3250DEVKITV2) += lpc3250-ea3250.dtb
+ 
+ dtb-$(CONFIG_ARCH_QEMU) += qemu-arm.dtb qemu-arm64.dtb
+ 
++dtb-$(CONFIG_ARCH_TIGER) += tiger.dtb
++
+ dtb-$(CONFIG_TARGET_CORSTONE1000) += corstone1000-mps3.dtb \
+ 				corstone1000-fvp.dtb
+ 
+diff --git a/arch/arm/dts/tiger.dts b/arch/arm/dts/tiger.dts
+new file mode 100644
+index 00000000..911e1a3f
+--- /dev/null
++++ b/arch/arm/dts/tiger.dts
+@@ -0,0 +1,29 @@
++// SPDX-License-Identifier: GPL-2.0+
++/dts-v1/;
++
++/ {
++	model = "tiger";
++	compatible = "tiger";
++	#address-cells = <2>;
++	#size-cells = <2>;
++
++	aliases {
++		serial0 = &uart0;
++	};
++
++	chosen {
++		stdout-path = "serial0:115200n8";
++	};
++
++	memory@40000000 {
++		device_type = "memory";
++		reg = <0x0 0x40000000 0x0 0x40000000>;
++	};
++
++	uart0: serial@9000000 {
++		compatible = "arm,pl011";
++		reg = <0x0 0x09000000 0x0 0x1000>;
++		clock = <24000000>;
++		bootph-all;
++	};
++};
+diff --git a/board/emulation/tiger/Kconfig b/board/emulation/tiger/Kconfig
+new file mode 100644
+index 00000000..2c1a1afc
+--- /dev/null
++++ b/board/emulation/tiger/Kconfig
+@@ -0,0 +1,12 @@
++if ARCH_TIGER
++
++config SYS_BOARD
++	default "tiger"
++
++config SYS_VENDOR
++	default "emulation"
++
++config SYS_CONFIG_NAME
++	default "tiger"
++
++endif
+diff --git a/board/emulation/tiger/Makefile b/board/emulation/tiger/Makefile
+new file mode 100644
+index 00000000..037b29b0
+--- /dev/null
++++ b/board/emulation/tiger/Makefile
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: GPL-2.0+
++obj-y := tiger.o
+diff --git a/board/emulation/tiger/tiger.c b/board/emulation/tiger/tiger.c
+new file mode 100644
+index 00000000..a1102209
+--- /dev/null
++++ b/board/emulation/tiger/tiger.c
+@@ -0,0 +1,40 @@
++// SPDX-License-Identifier: GPL-2.0+
++#include <asm/armv8/mmu.h>
++#include <config.h>
++#include <fdtdec.h>
++#include <init.h>
++#include <linux/sizes.h>
++
++static struct mm_region tiger_mem_map[] = {
++	{
++		.virt = 0x09000000,
++		.phys = 0x09000000,
++		.size = SZ_4K,
++		.attrs = PTE_BLOCK_MEMTYPE(MT_DEVICE_NGNRNE) |
++			 PTE_BLOCK_NON_SHARE | PTE_BLOCK_PXN | PTE_BLOCK_UXN,
++	},
++	{
++		.virt = CFG_SYS_SDRAM_BASE,
++		.phys = CFG_SYS_SDRAM_BASE,
++		.size = SZ_1G,
++		.attrs = PTE_BLOCK_MEMTYPE(MT_NORMAL) | PTE_BLOCK_INNER_SHARE,
++	},
++	{ 0 }
++};
++
++struct mm_region *mem_map = tiger_mem_map;
++
++int board_init(void)
++{
++	return 0;
++}
++
++int dram_init(void)
++{
++	return fdtdec_setup_mem_size_base();
++}
++
++int dram_init_banksize(void)
++{
++	return fdtdec_setup_memory_banksize();
++}
+diff --git a/board/emulation/tiger/tiger.env b/board/emulation/tiger/tiger.env
+new file mode 100644
+index 00000000..6bf36513
+--- /dev/null
++++ b/board/emulation/tiger/tiger.env
+@@ -0,0 +1 @@
++bootcmd=echo No boot media configured
+diff --git a/configs/tiger_defconfig b/configs/tiger_defconfig
+new file mode 100644
+index 00000000..ef8ecfb9
+--- /dev/null
++++ b/configs/tiger_defconfig
+@@ -0,0 +1,19 @@
++CONFIG_ARM=y
++CONFIG_ARCH_TIGER=y
++CONFIG_TEXT_BASE=0x48000000
++CONFIG_SYS_MALLOC_LEN=0x400000
++CONFIG_NR_DRAM_BANKS=1
++CONFIG_HAS_CUSTOM_SYS_INIT_SP_ADDR=y
++CONFIG_CUSTOM_SYS_INIT_SP_ADDR=0x40200000
++CONFIG_DEFAULT_DEVICE_TREE="tiger"
++CONFIG_SYS_LOAD_ADDR=0x50000000
++CONFIG_BOOTDELAY=-1
++# CONFIG_USE_BOOTCOMMAND is not set
++# CONFIG_DISPLAY_CPUINFO is not set
++CONFIG_CMD_BDI=y
++CONFIG_OF_SEPARATE=y
++CONFIG_ENV_IS_NOWHERE=y
++# CONFIG_NET is not set
++# CONFIG_MMC is not set
++CONFIG_SYSRESET=y
++# CONFIG_EFI_LOADER is not set
+diff --git a/include/configs/tiger.h b/include/configs/tiger.h
+new file mode 100644
+index 00000000..cd8cadb8
+--- /dev/null
++++ b/include/configs/tiger.h
+@@ -0,0 +1,7 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++#ifndef __CONFIG_TIGER_H
++#define __CONFIG_TIGER_H
++
++#define CFG_SYS_SDRAM_BASE	0x40000000
++
++#endif
