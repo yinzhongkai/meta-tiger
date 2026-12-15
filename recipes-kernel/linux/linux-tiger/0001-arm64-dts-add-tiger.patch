@@ -1,0 +1,83 @@
+Subject: [PATCH] arm64: dts: describe the tiger early console platform
+
+Upstream-Status: Inappropriate [book-yocto teaching platform]
+Signed-off-by: book-yocto yocto-engineer <yocto-engineer@book-yocto.local>
+---
+ arch/arm64/boot/dts/Makefile        |  1 +
+ arch/arm64/boot/dts/tiger/Makefile  |  2 ++
+ arch/arm64/boot/dts/tiger/tiger.dts | 48 +++++++++++++++++++++++++++++++++++++
+ 3 files changed, 51 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/Makefile b/arch/arm64/boot/dts/Makefile
+index 30dd634..c51827b 100644
+--- a/arch/arm64/boot/dts/Makefile
++++ b/arch/arm64/boot/dts/Makefile
+@@ -31,5 +31,6 @@ subdir-y += st
+ subdir-y += synaptics
+ subdir-y += tesla
+ subdir-y += ti
++subdir-y += tiger
+ subdir-y += toshiba
+ subdir-y += xilinx
+diff --git a/arch/arm64/boot/dts/tiger/Makefile b/arch/arm64/boot/dts/tiger/Makefile
+new file mode 100644
+index 0000000..7b5c15f
+--- /dev/null
++++ b/arch/arm64/boot/dts/tiger/Makefile
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: GPL-2.0-only
++dtb-y += tiger.dtb
+diff --git a/arch/arm64/boot/dts/tiger/tiger.dts b/arch/arm64/boot/dts/tiger/tiger.dts
+new file mode 100644
+index 0000000..8d95a65
+--- /dev/null
++++ b/arch/arm64/boot/dts/tiger/tiger.dts
+@@ -0,0 +1,48 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/dts-v1/;
++
++/ {
++	model = "tiger";
++	compatible = "tiger";
++	#address-cells = <2>;
++	#size-cells = <2>;
++
++	aliases {
++		serial0 = &uart0;
++	};
++
++	chosen {
++		stdout-path = "serial0:115200n8";
++	};
++
++	cpus {
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		cpu@0 {
++			device_type = "cpu";
++			compatible = "arm,cortex-a53";
++			reg = <0>;
++		};
++	};
++
++	/* TF-A reserves the first 16 MiB of DDR. */
++	memory@41000000 {
++		device_type = "memory";
++		reg = <0 0x41000000 0 0x3f000000>;
++	};
++
++	uartclk: clock-24000000 {
++		compatible = "fixed-clock";
++		#clock-cells = <0>;
++		clock-frequency = <24000000>;
++	};
++
++	/* Polling early console only. The model has no interrupt controller. */
++	uart0: serial@9000000 {
++		compatible = "arm,pl011", "arm,primecell";
++		reg = <0 0x09000000 0 0x1000>;
++		clocks = <&uartclk>, <&uartclk>;
++		clock-names = "uartclk", "apb_pclk";
++	};
++};
