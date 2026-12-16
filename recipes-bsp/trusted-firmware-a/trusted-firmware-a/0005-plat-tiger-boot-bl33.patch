@@ -1,0 +1,269 @@
+From 467b12b4b31c113734128906991bca69fb46fcf0 Mon Sep 17 00:00:00 2001
+From: book-yocto yocto-engineer <yocto-engineer@book-yocto.local>
+Date: Sun, 13 Dec 2026 18:36:06 +0800
+Subject: [PATCH] plat: tiger: load BL33 from the FIP and enter non-secure EL2
+
+Load BL33 into non-secure DDR with BL2. Validate the two-node
+handoff in BL31, enable its MMU and let the standard runtime
+initialize the non-secure context and exit to U-Boot.
+
+Upstream-Status: Inappropriate [book-yocto teaching platform]
+---
+ plat/tiger/bl2/bl2_setup.c    | 13 ++++++++-
+ plat/tiger/bl31/bl31_setup.c  | 66 +++++++++++++++++++++++++++++++++----------
+ plat/tiger/common/io_fip.c    | 14 ++++++---
+ plat/tiger/include/plat_def.h |  6 +++-
+ plat/tiger/platform.mk        |  2 +-
+ 5 files changed, 79 insertions(+), 22 deletions(-)
+
+diff --git a/plat/tiger/bl2/bl2_setup.c b/plat/tiger/bl2/bl2_setup.c
+index bdbc023..4c8ea23 100644
+--- a/plat/tiger/bl2/bl2_setup.c
++++ b/plat/tiger/bl2/bl2_setup.c
+@@ -22,6 +22,16 @@ static bl_mem_params_node_t bl2_images[] = {
+ 		SET_STATIC_PARAM_HEAD(image_info, PARAM_IMAGE_BINARY, VERSION_2, image_info_t, IMAGE_ATTRIB_PLAT_SETUP),
+ 		.image_info.image_base = BL31_BASE,
+ 		.image_info.image_max_size = BL31_LIMIT - BL31_BASE,
++		.next_handoff_image_id = BL33_IMAGE_ID,
++	},
++	{
++		.image_id = BL33_IMAGE_ID,
++		SET_STATIC_PARAM_HEAD(ep_info, PARAM_EP, VERSION_2, entry_point_info_t, NON_SECURE | EXECUTABLE),
++		.ep_info.pc = BL33_BASE,
++		.ep_info.spsr = SPSR_64(MODE_EL2, MODE_SP_ELX, DISABLE_ALL_EXCEPTIONS),
++		SET_STATIC_PARAM_HEAD(image_info, PARAM_IMAGE_BINARY, VERSION_2, image_info_t, 0),
++		.image_info.image_base = BL33_BASE,
++		.image_info.image_max_size = BL33_LIMIT - BL33_BASE,
+ 		.next_handoff_image_id = INVALID_IMAGE_ID,
+ 	},
+ };
+@@ -44,6 +54,7 @@ void bl2_early_platform_setup2(u_register_t arg0, u_register_t arg1, u_register_
+ 
+ void bl2_plat_arch_setup(void)
+ {
++	mmap_add_region(BL33_BASE, BL33_BASE, BL33_LIMIT - BL33_BASE, MT_MEMORY | MT_RW | MT_NS);
+ 	plat_map_boot_regions(BL_CODE_BASE, BL_CODE_END, BL_RO_DATA_BASE, BL_RO_DATA_END);
+ 	enable_mmu_el1(0U);
+ }
+@@ -72,6 +83,6 @@ int bl2_plat_handle_post_image_load(unsigned int image_id)
+ {
+ 	const bl_mem_params_node_t *image = get_bl_mem_params_node(image_id);
+ 
+-	NOTICE("TIGER BL2: BL31 loaded at 0x%lx (%u bytes)\n", (unsigned long)image->image_info.image_base, image->image_info.image_size);
++	NOTICE("TIGER BL2: BL%u loaded at 0x%lx (%u bytes)\n", image_id == BL31_IMAGE_ID ? 31U : 33U, (unsigned long)image->image_info.image_base, image->image_info.image_size);
+ 	return 0;
+ }
+diff --git a/plat/tiger/bl31/bl31_setup.c b/plat/tiger/bl31/bl31_setup.c
+index 6de201c..d3d500c 100644
+--- a/plat/tiger/bl31/bl31_setup.c
++++ b/plat/tiger/bl31/bl31_setup.c
+@@ -5,16 +5,41 @@
+ #include <common/bl_common.h>
+ #include <common/debug.h>
+ #include <common/desc_image_load.h>
+-#include <errno.h>
+ #include <lib/psci/psci.h>
++#include <lib/xlat_tables/xlat_tables_v2.h>
+ #include <plat/common/platform.h>
+ #include <plat_def.h>
+ 
+ #include "plat_private.h"
+ 
+-static bool bl31_handoff_in_bl2_ram(uintptr_t addr, size_t size)
++static entry_point_info_t bl33_ep;
++
++static bool in_bl2_ram(uintptr_t addr, size_t size)
++{
++	return ((addr % sizeof(uintptr_t)) == 0U) && (addr >= BL2_BASE) && (addr <= BL2_LIMIT - size);
++}
++
++static bool valid_image(const bl_params_node_t *node, unsigned int id, uintptr_t base, uintptr_t limit)
+ {
+-	return (addr >= BL2_BASE) && (addr <= BL2_LIMIT - size);
++	const image_info_t *image;
++	const entry_point_info_t *ep;
++
++	if (!in_bl2_ram((uintptr_t)node, sizeof(*node)) || (node->image_id != id))
++		return false;
++
++	image = node->image_info;
++	ep = node->ep_info;
++	if (!in_bl2_ram((uintptr_t)image, sizeof(*image)) || !in_bl2_ram((uintptr_t)ep, sizeof(*ep)))
++		return false;
++
++	if ((image->h.type != PARAM_IMAGE_BINARY) || (image->h.version != VERSION_2) || (image->h.size != sizeof(*image)))
++		return false;
++	if ((image->image_base != base) || (image->image_size == 0U) || (image->image_size > limit - base))
++		return false;
++	if ((ep->h.type != PARAM_EP) || (ep->h.version != VERSION_2) || (ep->h.size != sizeof(*ep)))
++		return false;
++
++	return (ep->pc == base) && (EP_GET_EXE(ep->h.attr) == EXECUTABLE);
+ }
+ 
+ void bl31_early_platform_setup2(u_register_t arg0, u_register_t arg1, u_register_t arg2, u_register_t arg3)
+@@ -25,43 +50,54 @@ void bl31_early_platform_setup2(u_register_t arg0, u_register_t arg1, u_register
+ 	plat_console_init();
+ 	NOTICE("TIGER BL31: entered EL%u\n", get_current_el());
+ 
+-	if (!bl31_handoff_in_bl2_ram(arg0, sizeof(*params)) || (params->h.type != PARAM_BL_PARAMS) || (params->h.version != VERSION_2))
++	if (!in_bl2_ram(arg0, sizeof(*params)) || (params->h.type != PARAM_BL_PARAMS) || (params->h.version != VERSION_2))
++		goto bad_handoff;
++	if (params->h.size != sizeof(*params))
+ 		goto bad_handoff;
+ 
+ 	node = params->head;
+-	if (!bl31_handoff_in_bl2_ram((uintptr_t)node, sizeof(*node)) ||
+-	    (node->image_id != BL31_IMAGE_ID) || (node->next_params_info != NULL) ||
+-	    !bl31_handoff_in_bl2_ram((uintptr_t)node->ep_info, sizeof(*node->ep_info)) ||
+-	    (node->ep_info->pc != BL31_BASE))
++	if (!valid_image(node, BL31_IMAGE_ID, BL31_BASE, BL31_LIMIT) || (GET_SECURITY_STATE(node->ep_info->h.attr) != SECURE))
+ 		goto bad_handoff;
+ 
+-	NOTICE("TIGER BL31: handoff 0x%lx, entry 0x%lx; stopping before runtime services\n", (unsigned long)arg0, (unsigned long)node->ep_info->pc);
+-	plat_park();
++	node = node->next_params_info;
++	if (!valid_image(node, BL33_IMAGE_ID, BL33_BASE, BL33_LIMIT) || (node->next_params_info != NULL))
++		goto bad_handoff;
++	if ((GET_SECURITY_STATE(node->ep_info->h.attr) != NON_SECURE) || (node->ep_info->spsr != SPSR_64(MODE_EL2, MODE_SP_ELX, DISABLE_ALL_EXCEPTIONS)))
++		goto bad_handoff;
++
++	/* Do not retain pointers into the BL2 parameter chain. */
++	bl33_ep = *node->ep_info;
++	NOTICE("TIGER BL31: BL33 entry 0x%lx, non-secure EL2h\n", (unsigned long)bl33_ep.pc);
++	return;
+ 
+ bad_handoff:
+ 	ERROR("TIGER BL31: invalid BL2 handoff\n");
+ 	plat_park();
+ }
+ 
+-/* The standard BL31 image links these hooks. The cold path parks above. */
+ void bl31_plat_arch_setup(void)
+ {
+-	plat_park();
++	plat_map_boot_regions(BL_CODE_BASE, BL_CODE_END, BL_RO_DATA_BASE, BL_RO_DATA_END);
++	enable_mmu_el3(0U);
+ }
+ 
+ void bl31_platform_setup(void)
+ {
+-	plat_park();
++	/* Single boot CPU and polling UART. No interrupt controller. */
+ }
+ 
+ entry_point_info_t *bl31_plat_get_next_image_ep_info(unsigned int type)
+ {
+-	return NULL;
++	return type == NON_SECURE ? &bl33_ep : NULL;
+ }
+ 
+ int plat_setup_psci_ops(uintptr_t entrypoint, const plat_psci_ops_t **ops)
+ {
+-	return -ENOTSUP;
++	/* The PSCI core requires a table. No platform power operations exist. */
++	static const plat_psci_ops_t tiger_ops = { 0 };
++
++	*ops = &tiger_ops;
++	return 0;
+ }
+ 
+ int plat_core_pos_by_mpidr(u_register_t mpidr)
+diff --git a/plat/tiger/common/io_fip.c b/plat/tiger/common/io_fip.c
+index f90ef67..2d09768 100644
+--- a/plat/tiger/common/io_fip.c
++++ b/plat/tiger/common/io_fip.c
+@@ -15,13 +15,14 @@
+ #include "io_fip.h"
+ #include "plat_private.h"
+ 
+-#define FIP_IMAGE_COUNT 2U
++#define FIP_IMAGE_COUNT 3U
+ 
+ static uintptr_t memmap_handle;
+ static uintptr_t fip_handle;
+ static io_block_spec_t fip_block = { .offset = FIP_WINDOW_BASE };
+ static const io_uuid_spec_t bl2_spec = { .uuid = UUID_TRUSTED_BOOT_FIRMWARE_BL2 };
+ static const io_uuid_spec_t bl31_spec = { .uuid = UUID_EL3_RUNTIME_FIRMWARE_BL31 };
++static const io_uuid_spec_t bl33_spec = { .uuid = UUID_NON_TRUSTED_FIRMWARE_BL33 };
+ static const uuid_t null_uuid;
+ 
+ static uint64_t io_fip_span(void)
+@@ -30,13 +31,13 @@ static uint64_t io_fip_span(void)
+ 	const fip_toc_entry_t *end_entry = &entry[FIP_IMAGE_COUNT];
+ 	uint64_t toc_end = sizeof(fip_toc_header_t) + (FIP_IMAGE_COUNT + 1U) * sizeof(*entry);
+ 	uint64_t end = toc_end;
+-	bool found_bl2 = false, found_bl31 = false;
++	bool found_bl2 = false, found_bl31 = false, found_bl33 = false;
+ 	unsigned int i;
+ 
+ 	if (mmio_read_32(FIP_WINDOW_BASE) != TOC_HEADER_NAME)
+ 		return 0;
+ 
+-	/* This port packages exactly BL2 and BL31, with one end record. */
++	/* This port packages exactly BL2, BL31 and BL33, with one end record. */
+ 	for (i = 0; i < FIP_IMAGE_COUNT; ++i) {
+ 		uint64_t offset = entry[i].offset_address;
+ 		uint64_t size = entry[i].size;
+@@ -48,13 +49,15 @@ static uint64_t io_fip_span(void)
+ 			found_bl2 = true;
+ 		} else if (!found_bl31 && (memcmp(&entry[i].uuid, &bl31_spec.uuid, sizeof(uuid_t)) == 0) && (size <= BL31_LIMIT - BL31_BASE)) {
+ 			found_bl31 = true;
++		} else if (!found_bl33 && (memcmp(&entry[i].uuid, &bl33_spec.uuid, sizeof(uuid_t)) == 0) && (size <= BL33_LIMIT - BL33_BASE)) {
++			found_bl33 = true;
+ 		} else {
+ 			return 0;
+ 		}
+ 		end = offset + size;
+ 	}
+ 
+-	if (!found_bl2 || !found_bl31 ||
++	if (!found_bl2 || !found_bl31 || !found_bl33 ||
+ 	    (memcmp(&end_entry->uuid, &null_uuid, sizeof(uuid_t)) != 0) ||
+ 	    (end_entry->offset_address != end) || (end_entry->size != 0U))
+ 		return 0;
+@@ -101,6 +104,9 @@ int plat_get_image_source(unsigned int image_id, uintptr_t *dev_handle, uintptr_
+ 	case BL31_IMAGE_ID:
+ 		*image_spec = (uintptr_t)&bl31_spec;
+ 		break;
++	case BL33_IMAGE_ID:
++		*image_spec = (uintptr_t)&bl33_spec;
++		break;
+ 	default:
+ 		return -ENOENT;
+ 	}
+diff --git a/plat/tiger/include/plat_def.h b/plat/tiger/include/plat_def.h
+index 0b3911d..59b3f21 100644
+--- a/plat/tiger/include/plat_def.h
++++ b/plat/tiger/include/plat_def.h
+@@ -35,7 +35,7 @@
+ #define FIP_WINDOW_BASE			UL(0x0a000000)
+ #define FIP_WINDOW_CAPACITY		UL(0x01000000)
+ 
+-/* All writable boot allocations stay within the model's existing DDR. */
++/* Reserve the first 16 MiB of DDR for TF-A. */
+ #define BOOT_RAM_BASE			UL(0x40000000)
+ #define BOOT_RAM_LIMIT			UL(0x41000000)
+ 
+@@ -48,4 +48,8 @@
+ #define BL31_BASE			BL2_LIMIT
+ #define BL31_LIMIT			UL(0x40800000)
+ 
++/* BL2 writes the U-Boot image and its control DTB into non-secure DDR. */
++#define BL33_BASE			UL(0x48000000)
++#define BL33_LIMIT			UL(0x4a000000)
++
+ #endif
+diff --git a/plat/tiger/platform.mk b/plat/tiger/platform.mk
+index be68ba6..2b0b730 100644
+--- a/plat/tiger/platform.mk
++++ b/plat/tiger/platform.mk
+@@ -11,7 +11,7 @@ USE_COHERENT_MEM := 0
+ HW_ASSISTED_COHERENCY := 1
+ CTX_INCLUDE_AARCH32_REGS := 0
+ SEPARATE_CODE_AND_RODATA := 1
+-NEED_BL33 := no
++NEED_BL33 := yes
+ 
+ TIGER_DIR := plat/tiger
+ PLAT_INCLUDES += -I$(TIGER_DIR)/include
