@@ -1,12 +1,12 @@
-Subject: [PATCH] arm64: dts: describe the tiger early console platform
+Subject: [PATCH] arm64: dts: describe tiger and reserve TF-A memory
 
 Upstream-Status: Inappropriate [book-yocto teaching platform]
 Signed-off-by: book-yocto yocto-engineer <yocto-engineer@book-yocto.local>
 ---
  arch/arm64/boot/dts/Makefile        |  1 +
  arch/arm64/boot/dts/tiger/Makefile  |  2 ++
- arch/arm64/boot/dts/tiger/tiger.dts | 48 +++++++++++++++++++++++++++++++++++++
- 3 files changed, 51 insertions(+)
+ arch/arm64/boot/dts/tiger/tiger.dts | 76 +++++++++++++++++++++++++++++++++++++
+ 3 files changed, 79 insertions(+)
 
 diff --git a/arch/arm64/boot/dts/Makefile b/arch/arm64/boot/dts/Makefile
 index 30dd634..c51827b 100644
@@ -29,10 +29,10 @@ index 0000000..7b5c15f
 +dtb-y += tiger.dtb
 diff --git a/arch/arm64/boot/dts/tiger/tiger.dts b/arch/arm64/boot/dts/tiger/tiger.dts
 new file mode 100644
-index 0000000..8d95a65
+index 0000000..1772b5a
 --- /dev/null
 +++ b/arch/arm64/boot/dts/tiger/tiger.dts
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,76 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/dts-v1/;
 +
@@ -41,6 +41,7 @@ index 0000000..8d95a65
 +	compatible = "tiger";
 +	#address-cells = <2>;
 +	#size-cells = <2>;
++	interrupt-parent = <&gic>;
 +
 +	aliases {
 +		serial0 = &uart0;
@@ -61,10 +62,37 @@ index 0000000..8d95a65
 +		};
 +	};
 +
-+	/* TF-A reserves the first 16 MiB of DDR. */
-+	memory@41000000 {
++	memory@40000000 {
 +		device_type = "memory";
-+		reg = <0 0x41000000 0 0x3f000000>;
++		reg = <0 0x40000000 0 0x40000000>;
++	};
++
++	reserved-memory {
++		#address-cells = <2>;
++		#size-cells = <2>;
++		ranges;
++
++		tf-a@40000000 {
++			reg = <0 0x40000000 0 0x01000000>;
++			no-map;
++		};
++	};
++
++	gic: interrupt-controller@8000000 {
++		compatible = "arm,cortex-a15-gic";
++		#interrupt-cells = <3>;
++		#address-cells = <0>;
++		interrupt-controller;
++		reg = <0 0x08000000 0 0x1000>,
++		      <0 0x08010000 0 0x2000>;
++	};
++
++	timer {
++		compatible = "arm,armv8-timer";
++		interrupts = <1 13 0x104>,
++			     <1 14 0x104>,
++			     <1 11 0x104>,
++			     <1 10 0x104>;
 +	};
 +
 +	uartclk: clock-24000000 {
@@ -73,10 +101,10 @@ index 0000000..8d95a65
 +		clock-frequency = <24000000>;
 +	};
 +
-+	/* Polling early console only. The model has no interrupt controller. */
 +	uart0: serial@9000000 {
 +		compatible = "arm,pl011", "arm,primecell";
 +		reg = <0 0x09000000 0 0x1000>;
++		interrupts = <0 0 4>;
 +		clocks = <&uartclk>, <&uartclk>;
 +		clock-names = "uartclk", "apb_pclk";
 +	};
