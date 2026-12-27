@@ -1,0 +1,163 @@
+From 0ce02cfc0fe0b347ddf1844bddba091b0c036ab6 Mon Sep 17 00:00:00 2001
+From: "zhongkai.yin" <yinzhongkai@yeah.net>
+Date: Sun, 27 Dec 2026 20:28:11 +0800
+Subject: [PATCH] T-021: arm: wire Tiger GICv2, architected timers and PL011
+
+Add a single CPU interface and 32 SPIs. Route the four Cortex-A53
+timer outputs to their architectural PPIs and UART0 to SPI 0.
+Use the non-banked GIC security configuration so that the existing
+firmware can hand off to the non-secure kernel without setting up
+interrupt groups. Keep the CPU's EL2 and EL3 support enabled.
+
+Keep CPU, GIC and UART creation in separate helpers so tiger_init()
+shows how the devices depend on each other.
+
+Upstream-Status: Inappropriate [project-specific teaching platform]
+---
+ hw/arm/Kconfig |  1 +
+ hw/arm/tiger.c | 92 ++++++++++++++++++++++++++++++++++++++++++++--------------
+ 2 files changed, 72 insertions(+), 21 deletions(-)
+
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index b6e6bb619..84b919329 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -684,4 +684,5 @@ config TIGER
+     bool
+     default y
+     depends on TCG && AARCH64
++    select ARM_GIC
+     select PL011
+diff --git a/hw/arm/tiger.c b/hw/arm/tiger.c
+index 0bac2b453..88a2e64e7 100644
+--- a/hw/arm/tiger.c
++++ b/hw/arm/tiger.c
+@@ -10,9 +10,11 @@
+ #include "qemu/error-report.h"
+ #include "exec/address-spaces.h"
+ #include "hw/arm/boot.h"
++#include "hw/arm/bsa.h"
+ #include "hw/boards.h"
+ #include "hw/char/pl011.h"
+ #include "hw/clock.h"
++#include "hw/intc/arm_gic.h"
+ #include "hw/loader.h"
+ #include "hw/qdev-clock.h"
+ #include "hw/qdev-properties.h"
+@@ -27,7 +29,11 @@ OBJECT_DECLARE_SIMPLE_TYPE(TigerMachineState, TIGER_MACHINE)
+ #define TIGER_ROM_SIZE MiB
+ #define TIGER_RAM_BASE 0x40000000ULL
+ #define TIGER_RAM_SIZE GiB
++#define TIGER_GICD_BASE 0x08000000ULL
++#define TIGER_GICC_BASE 0x08010000ULL
++#define TIGER_NUM_SPIS 32
+ #define TIGER_UART_BASE 0x09000000ULL
++#define TIGER_UART_SPI 0
+ #define TIGER_CLOCK_HZ 24000000
+ #define TIGER_FIP_BASE 0x0a000000ULL
+ #define TIGER_FIP_CAPACITY (16 * MiB)
+@@ -126,12 +132,73 @@ static void tiger_load_fip(TigerMachineState *s, MemoryRegion *sysmem)
+     memory_region_add_subregion(sysmem, TIGER_FIP_BASE, &s->fip);
+ }
+ 
++static ARMCPU *tiger_create_cpu(MachineState *ms, MemoryRegion *sysmem)
++{
++    ARMCPU *cpu = ARM_CPU(object_new(ms->cpu_type));
++
++    object_property_set_bool(OBJECT(cpu), "has_el2", true, &error_fatal);
++    object_property_set_bool(OBJECT(cpu), "has_el3", true, &error_fatal);
++    object_property_set_bool(OBJECT(cpu), "start-powered-off", false, &error_fatal);
++    object_property_set_int(OBJECT(cpu), "rvbar", 0, &error_fatal);
++    object_property_set_int(OBJECT(cpu), "cntfrq", TIGER_CLOCK_HZ, &error_fatal);
++    object_property_set_int(OBJECT(cpu), "psci-conduit", QEMU_PSCI_CONDUIT_DISABLED, &error_fatal);
++    object_property_set_link(OBJECT(cpu), "memory", OBJECT(sysmem), &error_fatal);
++    object_property_set_link(OBJECT(cpu), "secure-memory", OBJECT(sysmem), &error_fatal);
++    qdev_realize(DEVICE(cpu), NULL, &error_fatal);
++    object_unref(OBJECT(cpu));
++
++    return cpu;
++}
++
++static DeviceState *tiger_create_gic(DeviceState *cpu)
++{
++    static const int timer_intid[] = {
++        [GTIMER_PHYS] = ARCH_TIMER_NS_EL1_IRQ,
++        [GTIMER_VIRT] = ARCH_TIMER_VIRT_IRQ,
++        [GTIMER_HYP] = ARCH_TIMER_NS_EL2_IRQ,
++        [GTIMER_SEC] = ARCH_TIMER_S_EL1_IRQ,
++    };
++    DeviceState *gic = qdev_new(TYPE_ARM_GIC);
++    SysBusDevice *bus = SYS_BUS_DEVICE(gic);
++
++    qdev_prop_set_uint32(gic, "revision", 2);
++    qdev_prop_set_uint32(gic, "num-cpu", 1);
++    qdev_prop_set_uint32(gic, "num-irq", TIGER_NUM_SPIS + GIC_INTERNAL);
++    qdev_prop_set_bit(gic, "has-security-extensions", false);
++    qdev_prop_set_bit(gic, "has-virtualization-extensions", false);
++    sysbus_realize_and_unref(bus, &error_fatal);
++    sysbus_mmio_map(bus, 0, TIGER_GICD_BASE);
++    sysbus_mmio_map(bus, 1, TIGER_GICC_BASE);
++    sysbus_connect_irq(bus, 0, qdev_get_gpio_in(cpu, ARM_CPU_IRQ));
++    sysbus_connect_irq(bus, 1, qdev_get_gpio_in(cpu, ARM_CPU_FIQ));
++
++    /* CPU0's internal interrupt inputs follow all external SPIs. */
++    for (unsigned i = 0; i < ARRAY_SIZE(timer_intid); i++) {
++        qdev_connect_gpio_out(cpu, i, qdev_get_gpio_in(gic, TIGER_NUM_SPIS + timer_intid[i]));
++    }
++    return gic;
++}
++
++static void tiger_create_uart(TigerMachineState *s, DeviceState *gic)
++{
++    DeviceState *uart;
++
++    s->uartclk = clock_new(OBJECT(s), "uartclk");
++    clock_set_hz(s->uartclk, TIGER_CLOCK_HZ);
++    uart = qdev_new(TYPE_PL011);
++    qdev_prop_set_chr(uart, "chardev", serial_hd(0));
++    qdev_connect_clock_in(uart, "clk", s->uartclk);
++    sysbus_realize_and_unref(SYS_BUS_DEVICE(uart), &error_fatal);
++    sysbus_mmio_map(SYS_BUS_DEVICE(uart), 0, TIGER_UART_BASE);
++    sysbus_connect_irq(SYS_BUS_DEVICE(uart), 0, qdev_get_gpio_in(gic, TIGER_UART_SPI));
++}
++
+ static void tiger_init(MachineState *ms)
+ {
+     TigerMachineState *s = TIGER_MACHINE(ms);
+     MemoryRegion *sysmem = get_system_memory();
+     ARMCPU *cpu;
+-    DeviceState *uart;
++    DeviceState *gic;
+     g_autofree char *bios = NULL;
+     ssize_t loaded;
+ 
+@@ -177,26 +244,9 @@ static void tiger_init(MachineState *ms)
+ 
+     tiger_load_fip(s, sysmem);
+ 
+-    cpu = ARM_CPU(object_new(ms->cpu_type));
+-    object_property_set_bool(OBJECT(cpu), "has_el2", true, &error_fatal);
+-    object_property_set_bool(OBJECT(cpu), "has_el3", true, &error_fatal);
+-    object_property_set_bool(OBJECT(cpu), "start-powered-off", false, &error_fatal);
+-    object_property_set_int(OBJECT(cpu), "rvbar", 0, &error_fatal);
+-    object_property_set_int(OBJECT(cpu), "cntfrq", TIGER_CLOCK_HZ, &error_fatal);
+-    object_property_set_int(OBJECT(cpu), "psci-conduit", QEMU_PSCI_CONDUIT_DISABLED, &error_fatal);
+-    object_property_set_link(OBJECT(cpu), "memory", OBJECT(sysmem), &error_fatal);
+-    object_property_set_link(OBJECT(cpu), "secure-memory", OBJECT(sysmem), &error_fatal);
+-    qdev_realize(DEVICE(cpu), NULL, &error_fatal);
+-    object_unref(OBJECT(cpu));
+-
+-    s->uartclk = clock_new(OBJECT(ms), "uartclk");
+-    clock_set_hz(s->uartclk, TIGER_CLOCK_HZ);
+-    uart = qdev_new(TYPE_PL011);
+-    qdev_prop_set_chr(uart, "chardev", serial_hd(0));
+-    qdev_connect_clock_in(uart, "clk", s->uartclk);
+-    sysbus_realize_and_unref(SYS_BUS_DEVICE(uart), &error_fatal);
+-    sysbus_mmio_map(SYS_BUS_DEVICE(uart), 0, TIGER_UART_BASE);
+-    /* Polling only: no GIC, UART IRQ or timer PPI connections. */
++    cpu = tiger_create_cpu(ms, sysmem);
++    gic = tiger_create_gic(DEVICE(cpu));
++    tiger_create_uart(s, gic);
+ 
+     s->bootinfo.ram_size = TIGER_RAM_SIZE;
+     s->bootinfo.loader_start = TIGER_RAM_BASE;
